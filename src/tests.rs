@@ -134,6 +134,54 @@ fn protected() {
     }
 }
 #[test]
+fn rememberBackupCountPerDatabase() {
+    let (dir, mut s) = fixture();
+    safe(&mut s);
+    s.ask(Settings);
+    s.form.as_mut().unwrap().fields[0].1 = "9".into();
+    s.submit();
+    let path = dir.path().join("test.db");
+    assert!(!dir.path().join("test.db.sbl-backups").exists());
+    edit(&mut s, "saved");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    let mut reopened = Session::new(Some(path.clone()));
+    assert_eq!(reopened.backups, 9);
+    let (_other, second) = fixture();
+    reopened.open(&second.db.unwrap().path).unwrap();
+    assert_eq!(reopened.backups, 3);
+    reopened.open(&path).unwrap();
+    assert_eq!(reopened.backups, 9);
+}
+#[test]
+fn recallQueryWithoutExecuting() {
+    let (dir, mut s) = fixture();
+    for sql in ["SELECT 1", "SELECT 2", "SELECT 1"] {
+        s.ask(Query);
+        s.form.as_mut().unwrap().fields[0].1 = sql.into();
+        s.submit();
+        ok(&s);
+    }
+    s.ask(Query);
+    s.form.as_mut().unwrap().fields[0].1 = "draft".into();
+    s.ask(Recent);
+    assert_eq!(s.form.as_ref().unwrap().choices, ["SELECT 1", "SELECT 2"]);
+    s.cancel();
+    assert_eq!(s.form.as_ref().unwrap().fields[0].1, "draft");
+    s.ask(Recent);
+    s.form.as_mut().unwrap().fields[0].1 = "2".into();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.form.as_ref().unwrap().fields[0].1, "SELECT 2");
+    assert_eq!(s.view.query, "SELECT 1");
+    s.submit();
+    assert_eq!(s.view.query, "SELECT 2");
+    s.open(&dir.path().join("test.db")).unwrap();
+    s.ask(Recent);
+    assert!(s.form.is_none());
+}
+#[test]
 fn saveAndRotate() {
     let (d, mut s) = fixture();
     safe(&mut s);

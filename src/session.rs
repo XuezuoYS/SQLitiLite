@@ -11,6 +11,7 @@ pub enum Action {
     Switch,
     Filter,
     Query,
+    Recent,
     Write,
     Edit,
     Inspect,
@@ -84,6 +85,7 @@ impl Form {
             Quit => "放弃并退出",
             Discard => "放弃修改",
             Query => "运行查询",
+            Recent => "载入查询",
             Open => "打开文件",
             _ => "确定",
         }
@@ -103,7 +105,9 @@ pub struct Session {
     pub error: String,
     pub backups: usize,
     pub quit: bool,
-    pub lastQuery: String,
+    defaultBackups: Option<usize>,
+    recent: Vec<String>,
+    draft: Option<Form>,
     pub revision: u64,
 }
 fn parse(s: &str) -> Result<Value> {
@@ -209,10 +213,18 @@ impl Session {
     pub fn open(&mut self, path: &Path) -> Result<()> {
         ensure!(self.pending() == 0, "请先保存或放弃修改");
         let db = Database::open(path)?;
+        self.backups = match backup::inventory(&db.path) {
+            Ok(info) => info.count.or(self.defaultBackups).unwrap_or(3),
+            Err(e) => {
+                self.message = format!("备份记录异常，保存前请检查文件。{e}");
+                self.defaultBackups.unwrap_or(3)
+            }
+        };
         self.db = Some(db);
         self.view = View::default();
         self.form = None;
-        self.lastQuery.clear();
+        self.recent.clear();
+        self.draft = None;
         self.grid = Grid::default();
         self.objects.clear();
         self.refresh()
@@ -304,7 +316,11 @@ impl Session {
     }
     pub fn ask(&mut self, a: Action) {
         self.run(|s| {
-            s.form = Some(s.makeForm(a)?);
+            let next = s.makeForm(a)?;
+            if a == Recent {
+                s.draft = s.form.take().filter(|f| f.action == Query);
+            }
+            s.form = Some(next);
             Ok(())
         })
     }
@@ -337,13 +353,17 @@ impl Session {
             Help => {
                 return Ok(simple(
                     "快捷键",
-                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
+                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
                 ));
             }
             Settings => {
                 return Ok(field(
                     "备份设置",
-                    "仅本次运行有效。单代使用 .bak，多代从 .bak1 开始。",
+                    if self.db.is_some() {
+                        "下次备份后记住本库设置。减少代数会在轮换时移除旧备份。"
+                    } else {
+                        "设置本次运行的默认代数。已有备份的库沿用各自的代数。"
+                    },
                     "保留代数 · 1 到 9",
                     &self.backups.to_string(),
                 ));
@@ -388,7 +408,7 @@ impl Session {
                     db.mode == Mode::Full && db.changes.is_empty(),
                     "请先保存或放弃修改，再切到完全放行模式恢复"
                 );
-                let slots = backup::inventory(&db.path)?;
+                let slots = backup::inventory(&db.path)?.slots;
                 ensure!(!slots.is_empty(), "当前数据库还没有本程序管理的备份");
                 let mut f = field(
                     "从备份恢复",
@@ -481,16 +501,38 @@ impl Session {
                 "搜索内容",
                 &self.view.filter,
             ),
+            Recent => {
+                ensure!(!self.recent.is_empty(), "本次打开后还没有成功的查询");
+                let mut f = field(
+                    "最近查询",
+                    "仅载入编辑器，确认运行后才执行。",
+                    "查询序号",
+                    "1",
+                );
+                f.choices = self
+                    .recent
+                    .iter()
+                    .map(|sql| {
+                        let mut preview = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if preview.chars().count() > 60 {
+                            preview = preview.chars().take(59).collect();
+                            preview.push('…');
+                        }
+                        preview
+                    })
+                    .collect();
+                f
+            }
             Query => field(
                 "SQL 查询",
-                "每次一条只读查询，结果分页显示。",
+                "每次一条只读查询，结果分页显示。Ctrl+L 查看最近查询。",
                 "SQL",
-                &if self.lastQuery.is_empty() && self.view.table.is_empty() {
+                &if let Some(sql) = self.recent.first() {
+                    sql.clone()
+                } else if self.view.table.is_empty() {
                     "SELECT name, type FROM sqlite_schema".into()
-                } else if self.lastQuery.is_empty() {
-                    format!("SELECT * FROM {}", quote(&self.view.table))
                 } else {
-                    self.lastQuery.clone()
+                    format!("SELECT * FROM {}", quote(&self.view.table))
                 },
             ),
             Write => {
@@ -660,7 +702,10 @@ impl Session {
             .join(", ")
     }
     pub fn cancel(&mut self) {
-        self.form = None;
+        self.form = self.draft.take().map(|mut form| {
+            form.initial = true;
+            form
+        });
         self.error.clear()
     }
     pub fn submit(&mut self) {
@@ -703,6 +748,9 @@ impl Session {
                 let n = f.value(0).parse::<usize>()?;
                 ensure!((1..=9).contains(&n), "范围为 1 到 9");
                 self.backups = n;
+                if self.db.is_none() {
+                    self.defaultBackups = Some(n);
+                }
                 return Ok(());
             }
             Quit => {
@@ -735,7 +783,7 @@ impl Session {
                     .checked_sub(1)
                     .context("序号从 1 开始")?;
                 ensure!(
-                    backup::inventory(&db.path)? == f.sources,
+                    backup::inventory(&db.path)?.slots == f.sources,
                     "备份列表已变化，请重新打开"
                 );
                 let (path, hash) = f.sources.get(index).cloned().context("备份序号无效")?;
@@ -779,6 +827,19 @@ impl Session {
                 "3" => Mode::Full,
                 _ => bail!("请选择 1、2 或 3"),
             })?,
+            Recent => {
+                let index = f
+                    .value(0)
+                    .trim()
+                    .parse::<usize>()?
+                    .checked_sub(1)
+                    .context("序号从 1 开始")?;
+                let mut query = self.makeForm(Query)?;
+                query.fields[0].1 = self.recent.get(index).context("无效的查询序号")?.clone();
+                self.draft = None;
+                self.form = Some(query);
+                return Ok(());
+            }
             Query | Filter => {
                 let mut v = View {
                     table: self.view.table.clone(),
@@ -787,10 +848,15 @@ impl Session {
                 if f.action == Filter {
                     v.filter = f.value(0).into()
                 } else {
-                    self.lastQuery = f.value(0).into();
-                    v.query = self.lastQuery.clone()
+                    v.query = f.value(0).into();
                 }
-                return self.load(v);
+                self.load(v)?;
+                if f.action == Query && self.view.query.len() <= 64 * 1024 {
+                    self.recent.retain(|q| q != &self.view.query);
+                    self.recent.insert(0, self.view.query.clone());
+                    self.recent.truncate(9);
+                }
+                return Ok(());
             }
             Review => {
                 self.form = Some(self.makeForm(Confirm)?);

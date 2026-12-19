@@ -223,6 +223,7 @@ impl Workspace {
                 (Key::S, Review),
                 (Key::N, Insert),
                 (Key::B, Settings),
+                (Key::L, Recent),
                 (Key::R, RestorePick),
                 (Key::D, Discard),
             ] {
@@ -819,6 +820,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
             | Open
             | Create
             | CreateConfirm
+            | Recent
             | Help
             | Inspect
             | Review
@@ -836,6 +838,8 @@ fn dialog(ctx: &Context, s: &mut Session) {
         })
         });
     let mut submit = false;
+    let mut recent =
+        f.action == Query && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L));
     let mut cancel = false;
     let result = Modal::new(Id::unique(("form", f.action as u8)))
         .frame(Frame::new().fill(WHITE).inner_margin(24).corner_radius(12))
@@ -958,17 +962,34 @@ fn dialog(ctx: &Context, s: &mut Session) {
                         } else {
                             let multiline =
                                 matches!(f.action, Query | Write | Edit) || v.contains('\n');
-                            let widget = if multiline {
-                                TextEdit::multiline(v).desired_rows(5)
-                            } else {
-                                TextEdit::singleline(v)
-                            };
-                            let res = ui.add(
-                                widget
+                            let sql = matches!(f.action, Query | Write);
+                            let widget = if sql {
+                                TextEdit::multiline(v)
+                                    .desired_rows(7)
+                                    .code_editor()
+                                    .font(FontId::monospace(15.))
+                                    .background_color(SURFACE)
+                            } else if multiline {
+                                TextEdit::multiline(v)
+                                    .desired_rows(5)
                                     .font(FontId::proportional(16.))
-                                    .margin(7)
-                                    .desired_width(450.),
-                            );
+                            } else {
+                                TextEdit::singleline(v).font(FontId::proportional(16.))
+                            };
+                            let res = ui.add(widget.margin(7).desired_width(450.));
+                            if sql {
+                                border(
+                                    ui.painter(),
+                                    res.rect,
+                                    4,
+                                    if res.has_focus() { ACCENT } else { LINE },
+                                );
+                                ui.label(
+                                    RichText::new("Ctrl+Enter 提交    ·    Esc 取消")
+                                        .color(MUTED)
+                                        .size(13.),
+                                );
+                            }
                             if f.initial && i == 0 {
                                 res.request_focus()
                             }
@@ -1009,10 +1030,15 @@ fn dialog(ctx: &Context, s: &mut Session) {
                 cancel = ui
                     .add_sized([84., 36.], Button::new(RichText::new("取消").size(15.)))
                     .clicked();
+                if f.action == Query {
+                    recent |= ui.add_sized([120., 36.], Button::new("最近查询")).clicked();
+                }
             });
         });
     if cancel || result.should_close() {
         s.cancel()
+    } else if recent {
+        s.ask(Recent)
     } else if submit || keyboardSubmit {
         s.submitInteractive()
     }

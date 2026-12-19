@@ -117,9 +117,14 @@ pub fn createEmpty(path: &Path) -> Result<()> {
         .context("无法创建文件，不会覆盖已有文件")?;
     Ok(())
 }
-pub fn inventory(path: &Path) -> Result<Vec<(PathBuf, String)>> {
+#[derive(Default)]
+pub struct Inventory {
+    pub count: Option<usize>,
+    pub slots: Vec<(PathBuf, String)>,
+}
+pub fn inventory(path: &Path) -> Result<Inventory> {
     let manifest = suffix(path, ".sbl-backups");
-    let mut old = vec![];
+    let mut result = Inventory::default();
     if !vacant(&manifest)? {
         ensure!(fs::symlink_metadata(&manifest)?.is_file(), "备份记录异常");
         ensure!(manifest.metadata()?.len() <= 1024, "备份记录过长");
@@ -128,6 +133,7 @@ pub fn inventory(path: &Path) -> Result<Vec<(PathBuf, String)>> {
         ensure!(lines.next() == Some("sblitilite v1"), "备份记录冲突");
         let hashes: Vec<_> = lines.collect();
         ensure!((1..=9).contains(&hashes.len()), "备份记录损坏");
+        result.count = Some(hashes.len());
         for (i, hash) in hashes.iter().enumerate() {
             if *hash == "-" {
                 continue;
@@ -137,17 +143,18 @@ pub fn inventory(path: &Path) -> Result<Vec<(PathBuf, String)>> {
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
                 "备份校验记录损坏"
             );
-            old.push((p, hash.to_string()));
+            result.slots.push((p, hash.to_string()));
         }
     }
-    Ok(old)
+    Ok(result)
 }
 
 pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
     ensure!((1..=9).contains(&count), "备份代数应为 1 到 9");
     let dir = path.parent().context("无法定位数据库目录")?;
     let manifest = suffix(path, ".sbl-backups");
-    let old = inventory(path)?;
+    let inventory = inventory(path)?;
+    let old = inventory.slots;
     for (p, hash) in &old {
         ensure!(
             digest(p)? == *hash,
@@ -178,8 +185,7 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
     drop(check);
     tmp.as_file().sync_all()?;
     let hash = digest(tmp.path())?;
-    if old.first().is_some_and(|e| e.1 == hash && e.0 == slots[0])
-        && fs::read_to_string(&manifest)?.lines().count() == count + 1
+    if old.first().is_some_and(|e| e.1 == hash && e.0 == slots[0]) && inventory.count == Some(count)
     {
         return Ok(());
     }
@@ -228,7 +234,9 @@ pub fn verify(db: &Connection) -> Result<()> {
 /// Copy before rotation so even the oldest generation survives a failed restore.
 pub fn restore(writer: &mut Connection, target: &Path, plan: &Restore, count: usize) -> Result<()> {
     ensure!(
-        inventory(target)?.contains(&(plan.path.clone(), plan.hash.clone())),
+        inventory(target)?
+            .slots
+            .contains(&(plan.path.clone(), plan.hash.clone())),
         "备份记录已变化，请重新选择"
     );
     let mut tmp = tempfile::Builder::new()

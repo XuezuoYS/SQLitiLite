@@ -503,6 +503,7 @@ fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
     let form = s.form.as_mut().unwrap();
     match k.code {
         K::Esc => s.cancel(),
+        K::Char('l') if k.modifiers.contains(M::CONTROL) && form.action == Query => s.ask(Recent),
         K::Enter if k.kind == KeyEventKind::Press => s.submitInteractive(),
         K::PageDown => form.offset = form.offset.saturating_add(3).min(form.note.len()),
         K::PageUp => form.offset = form.offset.saturating_sub(3),
@@ -531,7 +532,7 @@ fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
                     *cursor = 0
                 }
                 K::Char(ch) if !k.modifiers.intersects(M::CONTROL | M::ALT) => {
-                    if matches!(form.action, Switch | Settings | RestorePick | Structure)
+                    if (matches!(form.action, Switch | Settings) || !form.choices.is_empty())
                         && ch.is_ascii_digit()
                     {
                         value.clear();
@@ -561,6 +562,7 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         match k.code {
             K::Char('o') => s.ask(Open),
             K::Char('k') => s.ask(Create),
+            K::Char('l') => s.ask(Recent),
             K::Char('q' | 'c') => s.requestQuit(),
             K::Char('s') => s.ask(Review),
             K::Char('d') => s.ask(Discard),
