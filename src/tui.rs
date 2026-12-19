@@ -1,0 +1,633 @@
+use crate::{
+    database::{Mode, PAGE, clean, display},
+    session::{Action, Session},
+};
+use Action::*;
+use anyhow::{Result, ensure};
+use crossterm::event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
+};
+use std::io::{IsTerminal, stdin, stdout};
+use unicode_width::UnicodeWidthStr;
+const BG: Color = Color::Rgb(15, 25, 37);
+const BAR: Color = Color::Rgb(25, 40, 56);
+
+const LIGHT: Color = Color::Rgb(221, 232, 241);
+const DIM: Color = Color::Rgb(145, 168, 188);
+const MINT: Color = Color::Rgb(99, 227, 194);
+const ACTIVE: Color = Color::Rgb(21, 69, 73);
+const WARN: Color = Color::Rgb(255, 158, 133);
+fn style(fg: Color, bg: Color) -> Style {
+    Style::default().fg(fg).bg(bg)
+}
+fn paint(f: &mut Frame, r: Rect, bg: Color) {
+    f.render_widget(Block::default().bg(bg), r)
+}
+fn label(f: &mut Frame, x: u16, y: u16, width: u16, s: &str, sty: Style) {
+    let r = Rect::new(x, y, width, 1).intersection(f.area());
+    if !r.is_empty() {
+        f.render_widget(Paragraph::new(clean(s)).style(sty), r)
+    }
+}
+fn keys(f: &mut Frame, r: Rect, pairs: &[(&str, &str)]) {
+    let mut spans = vec![Span::raw(" ")];
+    for (key, t) in pairs {
+        spans.push(Span::styled(format!(" {key} "), style(MINT, ACTIVE).bold()));
+        spans.push(Span::styled(format!(" {t}  "), style(LIGHT, BAR)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).bg(BAR), r)
+}
+pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
+    let area = f.area();
+    let (w, h) = (area.width, area.height);
+    paint(f, area, BG);
+    if w < 60 || h < 16 {
+        label(f, 0, 0, w, "请将终端扩大至 60 × 16", style(WARN, BG));
+        return;
+    }
+    paint(f, Rect::new(0, 0, w, 3), BAR);
+    label(f, 2, 1, 17, "◆ SQLitiLite", style(MINT, BAR).bold());
+    label(f, 20, 1, w - 48, &s.name(), style(LIGHT, BAR).bold());
+    let mode = s.mode();
+    label(
+        f,
+        w - 26,
+        1,
+        25,
+        &format!("{}  /  {} 项暂存", mode.label(), s.pending()),
+        style(if mode == Mode::Full { WARN } else { MINT }, BAR).bold(),
+    );
+    let sideW = if w >= 90 {
+        23
+    } else if side {
+        20
+    } else {
+        0
+    };
+    if sideW > 0 {
+        paint(f, Rect::new(0, 3, sideW, h - 6), BAR);
+        label(
+            f,
+            2,
+            4,
+            sideW - 2,
+            "数据库对象",
+            style(if side { MINT } else { DIM }, BAR).bold(),
+        );
+        let pos = s
+            .objects
+            .iter()
+            .position(|o| o.name == s.view.table)
+            .unwrap_or(0);
+        let start = pos.saturating_sub((h - 11) as usize);
+        for (i, obj) in s
+            .objects
+            .iter()
+            .skip(start)
+            .take((h - 10) as usize)
+            .enumerate()
+        {
+            let active = obj.name == s.view.table;
+            let y = 6 + i as u16;
+            let bg = if active { ACTIVE } else { BAR };
+            paint(f, Rect::new(1, y, sideW - 2, 1), bg);
+            label(
+                f,
+                2,
+                y,
+                sideW - 3,
+                &format!(
+                    "{} {}",
+                    if active {
+                        ">"
+                    } else if obj.kind == "view" {
+                        "v"
+                    } else {
+                        " "
+                    },
+                    obj.name
+                ),
+                style(if active { MINT } else { LIGHT }, bg),
+            )
+        }
+    }
+    let l = sideW + 2;
+    let width = w - l - 2;
+    if s.db.is_none() {
+        let y = h / 2;
+        for (i, t) in [
+            "打开本地 SQLite 数据库",
+            "Ctrl+O  输入文件路径",
+            "默认只读    F1  快捷键",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = l + width.saturating_sub(t.width() as u16) / 2;
+            label(
+                f,
+                x,
+                y - 2 + i as u16 * 2,
+                width,
+                t,
+                style(if i == 1 { MINT } else { LIGHT }, BG),
+            )
+        }
+    } else {
+        let tab = if !s.view.query.is_empty() {
+            "SQL"
+        } else if s.view.schema {
+            "结构"
+        } else {
+            "数据"
+        };
+        let title = format!(
+            "{}    /    {}    {}",
+            s.view.table,
+            tab,
+            if s.view.filter.is_empty() {
+                String::new()
+            } else {
+                format!("筛选  {}", s.view.filter)
+            }
+        );
+        label(
+            f,
+            l,
+            4,
+            width.saturating_sub(14),
+            &title,
+            style(if side { DIM } else { MINT }, BG).bold(),
+        );
+        label(
+            f,
+            w - 15,
+            4,
+            14,
+            &format!("第 {} 页", s.view.page + 1),
+            style(DIM, BG),
+        );
+        paint(f, Rect::new(l, 6, width, 1), BAR);
+        label(f, l + 1, 6, 5, "#", style(DIM, BAR));
+        let rows = (h - 12) as usize;
+        let mono = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let first = s.row.saturating_sub(rows - 1);
+        for (n, _) in s.grid.rows.iter().skip(first).take(rows).enumerate() {
+            let y = 7 + n as u16;
+            let bg = if first + n == s.row { ACTIVE } else { BG };
+            paint(f, Rect::new(l, y, width, 1), bg);
+            label(
+                f,
+                l,
+                y,
+                6,
+                &format!(
+                    "{}{}{}",
+                    if first + n == s.row { ">" } else { " " },
+                    s.rowMark(first + n),
+                    s.view.page * PAGE + first + n + 1
+                ),
+                style(if first + n == s.row { MINT } else { DIM }, bg),
+            )
+        }
+        let mut sizes = vec![];
+        for (j, c) in s.grid.columns.iter().enumerate() {
+            let longest = s
+                .grid
+                .rows
+                .iter()
+                .take(25)
+                .map(|r| display(&r[j]).width())
+                .max()
+                .unwrap_or(0);
+            sizes.push((longest.max(c.name.width() + 2) + 2).clamp(7, 26) as u16);
+        }
+        let available = width - 6;
+        let mut start = 0;
+        let mut used = 0;
+        for (i, size) in sizes.iter().enumerate().take(s.col + 1) {
+            used += size;
+            while used > available && start < i {
+                used -= sizes[start];
+                start += 1
+            }
+        }
+        let mut x = l + 6;
+        let mut space = available;
+        let mut fit = 0;
+        for size in &sizes[start..] {
+            if *size > space {
+                break;
+            }
+            space -= size;
+            fit += 1
+        }
+        if fit > 0 {
+            for (i, size) in sizes[start..start + fit].iter_mut().enumerate() {
+                *size += space / fit as u16 + u16::from(i < (space as usize) % fit)
+            }
+        }
+        let mut last = 0;
+        for (j, c) in s.grid.columns.iter().enumerate().skip(start) {
+            let size = sizes[j].min(w - 2 - x);
+            if size < 4 || size < sizes[j] && j > start {
+                break;
+            }
+            last = j + 1;
+            let active = j == s.col && !side;
+            let order = if s.view.sort == Some((j, false)) {
+                " ^"
+            } else if s.view.sort == Some((j, true)) {
+                " v"
+            } else if c.pk {
+                " *"
+            } else {
+                ""
+            };
+            label(
+                f,
+                x + 1,
+                6,
+                size - 1,
+                &format!("{}{order}", c.name),
+                style(if active { MINT } else { LIGHT }, BAR).bold(),
+            );
+            for (n, r) in s.grid.rows.iter().skip(first).take(rows).enumerate() {
+                let y = 7 + n as u16;
+                let (fg, bg) = if first + n == s.row && active {
+                    (BG, MINT)
+                } else if first + n == s.row {
+                    (LIGHT, ACTIVE)
+                } else if n % 2 == 1 {
+                    (LIGHT, Color::Rgb(19, 31, 45))
+                } else {
+                    (LIGHT, BG)
+                };
+                paint(f, Rect::new(x, y, size, 1), bg);
+                label(
+                    f,
+                    x + 1,
+                    y,
+                    size - 2,
+                    &display(&r[j]),
+                    if mono && first + n == s.row && active {
+                        style(fg, bg).reversed()
+                    } else {
+                        style(fg, bg)
+                    },
+                )
+            }
+            x += size;
+        }
+        if start > 0 {
+            label(f, l + 5, 6, 1, "<", style(MINT, BAR))
+        }
+        if last < s.grid.columns.len() {
+            label(f, w - 2, 6, 1, ">", style(MINT, BAR))
+        }
+        if s.grid.rows.is_empty() {
+            label(f, l + 2, 8, width, "暂无数据", style(DIM, BG))
+        }
+        if let Some(row) = s.grid.rows.get(s.row) {
+            let c = &s.grid.columns[s.col];
+            paint(f, Rect::new(l, h - 5, width, 2), BAR);
+            label(
+                f,
+                l + 1,
+                h - 5,
+                width - 1,
+                &format!(
+                    "列 {}/{}   {}  {}    /    {}",
+                    s.col + 1,
+                    s.grid.columns.len(),
+                    c.name,
+                    c.kind,
+                    display(&row[s.col])
+                ),
+                style(MINT, BAR),
+            );
+            label(
+                f,
+                l + 1,
+                h - 4,
+                width - 1,
+                &format!(
+                    "本页 {} 行   /   {} 列    ·    保留 {} 代备份",
+                    s.grid.rows.len(),
+                    s.grid.columns.len(),
+                    s.backups
+                ),
+                style(DIM, BAR),
+            )
+        }
+    }
+    let msg = if !s.error.is_empty() {
+        &s.error
+    } else if let Some(note) = s.queueNotice() {
+        note
+    } else if !s.message.is_empty() {
+        &s.message
+    } else if s.pending() > 0 {
+        "修改仅在内存中，Ctrl+S 核对保存"
+    } else {
+        "Tab 切换区域    PgUp / PgDn 翻页    空格排序"
+    };
+    paint(f, Rect::new(0, h - 3, w, 1), BG);
+    label(
+        f,
+        2,
+        h - 3,
+        w - 3,
+        msg,
+        style(if s.error.is_empty() { DIM } else { WARN }, BG),
+    );
+    paint(f, Rect::new(0, h - 2, w, 2), BAR);
+    keys(
+        f,
+        Rect::new(0, h - 2, w, 1),
+        &[
+            ("F1", "帮助"),
+            ("^O", "打开"),
+            ("F2", "模式"),
+            ("F3", "筛选"),
+            (
+                "F4",
+                if s.cellAction() == Inspect {
+                    "查看"
+                } else {
+                    "编辑"
+                },
+            ),
+            ("F5", "结构"),
+            ("F6", "SQL"),
+            ("^R", "恢复"),
+            ("^S", "保存"),
+            ("^Q", "退出"),
+        ],
+    );
+    if let Some(form) = &s.form {
+        let mw = (w - 6).min(78);
+        let mh = (h - 2).min(24);
+        let r = Rect::new((w - mw) / 2, (h - mh) / 2, mw, mh);
+        f.render_widget(Clear, r);
+        f.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .title(format!("  {}  ", form.title))
+                .style(style(MINT, BAR)),
+            r,
+        );
+        let x = r.x + 3;
+        let y = r.y + 2;
+        let width = mw - 6;
+        let bottom = r.bottom() - 3;
+        let field = form.fields.get(form.focus);
+        let textH = mh - if field.is_some() { 11 } else { 6 };
+        let mut lines = String::new();
+        for (i, item) in form.choices.iter().enumerate() {
+            let num = (i + 1).to_string();
+            let active = form.fields[0].1 == num;
+            lines.push_str(&format!(
+                "{} {num}    {}\n",
+                if active { ">" } else { " " },
+                clean(item)
+            ));
+        }
+        if !lines.is_empty() {
+            lines.push('\n')
+        }
+        lines.push_str(&form.note.lines().map(clean).collect::<Vec<_>>().join("\n"));
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((form.offset as u16, 0))
+                .style(style(LIGHT, BAR)),
+            Rect::new(x, y, width, textH),
+        );
+        if let Some((name, value)) = field {
+            label(
+                f,
+                x,
+                bottom - 6,
+                width,
+                &format!(
+                    "{}  ({}/{})  Tab 切换",
+                    name,
+                    form.focus + 1,
+                    form.fields.len()
+                ),
+                style(MINT, BAR),
+            );
+            let end = cursor.min(value.len());
+            let mut start = end;
+            let mut cells = 0;
+            for (i, c) in value[..end].char_indices().rev() {
+                cells += unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
+                if cells >= width.saturating_sub(4) as usize {
+                    break;
+                }
+                start = i;
+            }
+            let before = &value[start..end];
+            paint(f, Rect::new(x, bottom - 5, width, 1), BG);
+            label(
+                f,
+                x + 1,
+                bottom - 5,
+                width - 2,
+                &value[start..],
+                style(LIGHT, BG),
+            );
+            f.set_cursor_position((x + 1 + clean(before).width() as u16, bottom - 5))
+        }
+        if !s.error.is_empty() {
+            label(f, x, bottom - 1, width, &s.error, style(WARN, BAR))
+        }
+        keys(
+            f,
+            Rect::new(x - 1, bottom + 1, width + 2, 1),
+            &[
+                ("Enter", form.accept()),
+                ("Esc", "取消"),
+                ("PgUp/Dn", "滚动"),
+            ],
+        )
+    }
+}
+
+fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
+    let form = s.form.as_mut().unwrap();
+    match k.code {
+        K::Esc => s.cancel(),
+        K::Enter if k.kind == KeyEventKind::Press => s.submitInteractive(),
+        K::PageDown => form.offset = form.offset.saturating_add(3).min(form.note.len()),
+        K::PageUp => form.offset = form.offset.saturating_sub(3),
+        _ if form.fields.is_empty() => {}
+        K::Tab | K::BackTab | K::Up | K::Down => {
+            let n = form.fields.len();
+            form.focus = (form.focus
+                + if matches!(k.code, K::Up | K::BackTab) {
+                    n - 1
+                } else {
+                    1
+                })
+                % n;
+            *cursor = form.fields[form.focus].1.len()
+        }
+        _ => {
+            let value = &mut form.fields[form.focus].1;
+            let left = value[..*cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |e| e.0);
+            let right = *cursor + value[*cursor..].chars().next().map_or(0, char::len_utf8);
+            match k.code {
+                K::Char('u') if k.modifiers.contains(M::CONTROL) => {
+                    value.clear();
+                    *cursor = 0
+                }
+                K::Char(ch) if !k.modifiers.intersects(M::CONTROL | M::ALT) => {
+                    if matches!(form.action, Switch | Settings | RestorePick | Structure)
+                        && ch.is_ascii_digit()
+                    {
+                        value.clear();
+                        *cursor = 0
+                    }
+                    value.insert(*cursor, ch);
+                    *cursor += ch.len_utf8()
+                }
+                K::Left => *cursor = left,
+                K::Right => *cursor = right,
+                K::Home => *cursor = 0,
+                K::End => *cursor = value.len(),
+                K::Backspace => {
+                    value.drain(left..*cursor);
+                    *cursor = left
+                }
+                K::Delete => {
+                    value.drain(*cursor..right);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
+    if k.modifiers.contains(M::CONTROL) {
+        match k.code {
+            K::Char('o') => s.ask(Open),
+            K::Char('q' | 'c') => s.requestQuit(),
+            K::Char('s') => s.ask(Review),
+            K::Char('d') => s.ask(Discard),
+            K::Char('b') => s.ask(Settings),
+            K::Char('r') => s.ask(RestorePick),
+            K::Char('n') => s.ask(Insert),
+            K::Char('z') => s.run(|a| a.history(false)),
+            K::Char('y') => s.run(|a| a.history(true)),
+            _ => {}
+        }
+        return;
+    }
+    match k.code {
+        K::Char('q') => s.requestQuit(),
+        K::Char('o') => s.ask(Open),
+        K::Char('s') if k.modifiers.contains(M::ALT) => s.run(|a| a.tab(!a.view.schema)),
+        K::Tab | K::BackTab => *side = !*side,
+        K::F(1) => s.ask(Help),
+        K::F(2) => s.ask(Switch),
+        K::F(3) | K::Char('/') => s.ask(Filter),
+        K::F(4) => s.ask(s.cellAction()),
+        K::F(5) => s.ask(Structure),
+        K::F(6) => s.ask(Query),
+        K::F(7) => s.ask(Write),
+        K::F(8) => s.ask(Table),
+        K::F(9) => s.ask(Column),
+        K::F(10) => s.ask(Index),
+        K::Enter if *side => *side = false,
+        K::Up | K::Down if *side && !s.objects.is_empty() => {
+            let i = s
+                .objects
+                .iter()
+                .position(|o| o.name == s.view.table)
+                .unwrap_or(0);
+            let next = if k.code == K::Up {
+                i.saturating_sub(1)
+            } else {
+                (i + 1).min(s.objects.len() - 1)
+            };
+            s.run(|a| a.select(next))
+        }
+        K::Enter => s.ask(s.cellAction()),
+        K::Delete => s.ask(Delete),
+        K::Insert => s.ask(Insert),
+        K::PageDown | K::PageUp => s.browse(move |a| a.page(k.code == K::PageDown)),
+        K::Char(' ') => s.browse(|a| a.sort(a.col)),
+        K::Up => s.row = s.row.saturating_sub(1),
+        K::Down => s.row = (s.row + 1).min(s.grid.rows.len().saturating_sub(1)),
+        K::Left => s.col = s.col.saturating_sub(1),
+        K::Right => s.col = (s.col + 1).min(s.grid.columns.len().saturating_sub(1)),
+        _ => {}
+    }
+}
+pub fn run(mut s: Session) -> Result<()> {
+    ensure!(
+        stdin().is_terminal() && stdout().is_terminal(),
+        "TUI 需要交互式终端。SSH 请分配 PTY。"
+    );
+    let mut term = ratatui::try_init()?;
+    let result = (|| -> Result<()> {
+        let (mut side, mut cursor) = (false, 0);
+        while !s.quit {
+            if s.poll() {
+                let job = s.job.as_mut().unwrap();
+                term.draw(|f| {
+                    let r = f.area();
+                    paint(f, r, BG);
+                    f.render_widget(
+                        Paragraph::new(job.label).centered().style(style(MINT, BG)),
+                        Rect::new(0, r.height / 2, r.width, 1),
+                    );
+                    if job.cancellable() && r.height >= 5 {
+                        f.render_widget(
+                            Paragraph::new("Esc  取消查询")
+                                .centered()
+                                .style(style(DIM, BG)),
+                            Rect::new(0, r.height / 2 + 2, r.width, 1),
+                        );
+                    }
+                })?;
+                if event::poll(std::time::Duration::from_millis(40))?
+                    && let Event::Key(k) = event::read()?
+                    && k.code == K::Esc
+                {
+                    job.cancel()
+                }
+                continue;
+            }
+            if let Some(f) = s.form.as_mut()
+                && f.initial
+            {
+                cursor = f.fields.first().map_or(0, |p| p.1.len());
+                f.initial = false
+            }
+            term.draw(|f| draw(f, &s, side, cursor))?;
+            if let Event::Key(k) = event::read()?
+                && k.kind != KeyEventKind::Release
+            {
+                if s.form.is_some() {
+                    input(&mut s, k, &mut cursor)
+                } else {
+                    handle(&mut s, k, &mut side)
+                }
+            }
+        }
+        Ok(())
+    })();
+    ratatui::restore();
+    result
+}

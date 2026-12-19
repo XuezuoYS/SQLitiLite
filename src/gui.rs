@@ -1,0 +1,1141 @@
+use crate::{
+    database::{Mode, PAGE, clean, display},
+    session::{Action, Session},
+};
+use Action::*;
+use eframe::egui::{Color32 as C, *};
+const INK: C = C::from_rgb(27, 43, 57);
+const MUTED: C = C::from_rgb(92, 113, 130);
+const LINE: C = C::from_rgb(223, 230, 235);
+const SURFACE: C = C::from_rgb(246, 248, 250);
+const ACCENT: C = C::from_rgb(0, 119, 106);
+const MINT: C = C::from_rgb(222, 246, 238);
+const NAV: C = C::from_rgb(23, 37, 51);
+const DIM: C = C::from_rgb(150, 172, 188);
+const TEAL: C = C::from_rgb(98, 224, 193);
+const RED: C = C::from_rgb(181, 54, 57);
+const WHITE: C = C::WHITE;
+fn boxAt(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+fn fill(p: &Painter, r: Rect, radius: u8, c: C) {
+    p.rect_filled(r, radius, c);
+}
+fn border(p: &Painter, r: Rect, radius: u8, c: C) {
+    p.rect_stroke(r, radius, (1., c), StrokeKind::Inside);
+}
+fn line(p: &Painter, x: f32, y: f32, x2: f32, y2: f32, c: C) {
+    p.line_segment([pos2(x, y), pos2(x2, y2)], (1., c));
+}
+fn heading(p: &Painter, x: f32, y: f32, t: &str, size: f32, c: C) {
+    p.text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        t,
+        FontId::new(size, FontFamily::Name("display".into())),
+        c,
+    );
+}
+fn text(p: &Painter, x: f32, y: f32, t: &str, size: f32, c: C) {
+    p.text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        t,
+        FontId::proportional(size),
+        c,
+    );
+}
+fn centered(p: &Painter, r: Rect, t: &str, size: f32, c: C) {
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        t,
+        FontId::proportional(size),
+        c,
+    );
+}
+fn clip(p: &Painter, r: Rect, t: &str, size: f32, c: C) {
+    text(
+        &p.with_clip_rect(r),
+        r.left() + 1.,
+        r.center().y,
+        t,
+        size,
+        c,
+    )
+}
+fn hit(ui: &Ui, r: Rect, name: &str) -> Response {
+    ui.interact(r, ui.scope_id().with(name), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+fn button(ui: &Ui, r: Rect, t: &str, primary: bool) -> bool {
+    let res = hit(ui, r, t);
+    let p = ui.painter();
+    fill(
+        p,
+        r,
+        6,
+        match (primary, res.hovered()) {
+            (true, true) => C::from_rgb(0, 96, 85),
+            (true, false) => ACCENT,
+            (false, true) => MINT,
+            _ => WHITE,
+        },
+    );
+    if !primary {
+        border(p, r, 6, LINE)
+    }
+    centered(p, r, t, 14., if primary { WHITE } else { INK });
+    res.clicked()
+}
+fn mark(p: &Painter, x: f32, y: f32, k: f32, c: C) {
+    for i in (0..3).rev() {
+        let mid = pos2(x, y + k * (i as f32 - 1.) * 0.58);
+        let pts = [(-1., 0.), (0., -0.48), (1., 0.), (0., 0.48)]
+            .iter()
+            .map(|&(a, b)| mid + vec2(a * k, b * k))
+            .collect();
+        p.add(Shape::convex_polygon(pts, c, (1.6, NAV)));
+    }
+}
+fn tableIcon(p: &Painter, x: f32, y: f32, c: C) {
+    border(p, boxAt(x, y - 6., 14., 13.), 2, c);
+    line(p, x, y - 1.5, x + 14., y - 1.5, c);
+    line(p, x + 5., y - 2., x + 5., y + 6., c);
+}
+fn fonts(ctx: &Context) {
+    let mut f = FontDefinitions::default();
+    for path in [
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ] {
+        if let Ok(data) = std::fs::read(path) {
+            let mut font = FontData::from_owned(data);
+            if path.contains("NotoSansCJK") {
+                font.index = 2
+            }
+            f.font_data.insert("cjk".into(), font.into());
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                f.families.get_mut(&family).unwrap().push("cjk".into())
+            }
+            break;
+        }
+    }
+    let mut headings = f.families[&FontFamily::Proportional].clone();
+    for (key, path) in [
+        ("ui", "C:/Windows/Fonts/segoeui.ttf"),
+        ("bold", "C:/Windows/Fonts/seguisb.ttf"),
+        (
+            "linuxBold",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            f.font_data
+                .insert(key.into(), FontData::from_owned(bytes).into());
+            if key == "ui" {
+                f.families
+                    .get_mut(&FontFamily::Proportional)
+                    .unwrap()
+                    .insert(0, key.into())
+            }
+            headings.insert(0, key.into())
+        }
+    }
+    f.families
+        .insert(FontFamily::Name("display".into()), headings);
+    ctx.set_fonts(f);
+    ctx.set_theme(Theme::Light);
+    let mut visuals = Visuals::light();
+    visuals.selection.bg_fill = ACCENT;
+    visuals.override_text_color = Some(INK);
+    visuals.widgets.active.bg_fill = MINT;
+    ctx.set_visuals(visuals);
+}
+pub fn run(s: Session) -> anyhow::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1160., 740.])
+            .with_min_inner_size([860., 530.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "SQLitiLite",
+        options,
+        Box::new(move |cc| {
+            fonts(&cc.egui_ctx);
+            Ok(Box::new(Workspace {
+                s,
+                find: String::new(),
+                reveal: false,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+struct Workspace {
+    s: Session,
+    find: String,
+    reveal: bool,
+}
+fn openFile(s: &mut Session) {
+    if s.pending() != 0 {
+        s.ask(Open);
+        return;
+    }
+    if let Some(path) = rfd::FileDialog::new()
+        .add_filter("SQLite", &["db", "sqlite", "sqlite3", "db3", "bak", "bak1"])
+        .add_filter("全部文件", &["*"])
+        .pick_file()
+    {
+        s.run(|a| a.open(&path))
+    }
+}
+impl Workspace {
+    fn shortcuts(&mut self, ui: &Ui) {
+        let s = &mut self.s;
+        if s.form.is_some() {
+            return;
+        }
+        if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
+            s.run(|a| a.open(&path));
+            self.find.clear()
+        }
+        let ctrl = ui.input(|i| i.modifiers.command);
+        let key = |k| ui.input(|i| i.key_pressed(k));
+        if ctrl && key(Key::O) {
+            openFile(s);
+            self.find.clear();
+            return;
+        }
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        if ctrl {
+            for (k, a) in [
+                (Key::S, Review),
+                (Key::N, Insert),
+                (Key::B, Settings),
+                (Key::R, RestorePick),
+                (Key::D, Discard),
+            ] {
+                if key(k) {
+                    s.ask(a);
+                    return;
+                }
+            }
+            if key(Key::Q) {
+                s.requestQuit()
+            }
+            if key(Key::Z) || key(Key::Y) {
+                s.run(|a| a.history(key(Key::Y)))
+            }
+            return;
+        }
+        for (k, a) in [
+            (Key::F1, Help),
+            (Key::F2, Switch),
+            (Key::F3, Filter),
+            (Key::F4, s.cellAction()),
+            (Key::F5, Structure),
+            (Key::F6, Query),
+            (Key::F7, Write),
+            (Key::F8, Table),
+            (Key::F9, Column),
+            (Key::F10, Index),
+            (Key::Enter, s.cellAction()),
+            (Key::Delete, Delete),
+        ] {
+            if key(k) {
+                s.ask(a);
+                return;
+            }
+        }
+        if key(Key::S) && ui.input(|i| i.modifiers.alt) {
+            s.run(|a| a.tab(!a.view.schema))
+        }
+        if key(Key::PageDown) || key(Key::PageUp) {
+            let next = key(Key::PageDown);
+            s.browse(move |a| a.page(next))
+        }
+        if key(Key::ArrowDown) || key(Key::ArrowUp) || key(Key::ArrowLeft) || key(Key::ArrowRight) {
+            s.row = (s.row + key(Key::ArrowDown) as usize)
+                .saturating_sub(key(Key::ArrowUp) as usize)
+                .min(s.grid.rows.len().saturating_sub(1));
+            s.col = (s.col + key(Key::ArrowRight) as usize)
+                .saturating_sub(key(Key::ArrowLeft) as usize)
+                .min(s.grid.columns.len().saturating_sub(1));
+            self.reveal = true
+        }
+    }
+    fn side(&mut self, ui: &mut Ui, side: f32, h: f32) {
+        let p = ui.painter().clone();
+        let s = &mut self.s;
+        fill(&p, boxAt(0., 0., side, h), 0, NAV);
+        mark(&p, 30., 32., 15., TEAL);
+        heading(&p, 55., 31., "SQLitiLite", 22., WHITE);
+        let open = boxAt(16., 69., side - 32., 36.);
+        let o = hit(ui, open, "open");
+        fill(
+            &p,
+            open,
+            6,
+            if o.hovered() {
+                C::from_rgb(62, 86, 102)
+            } else {
+                C::from_rgb(42, 60, 77)
+            },
+        );
+        text(&p, 29., 87., "＋   打开数据库", 14., WHITE);
+        text(&p, side - 74., 87., "Ctrl O", 12., DIM);
+        if o.clicked() {
+            openFile(s);
+            self.find.clear()
+        }
+        text(&p, 19., 136., "数据库对象", 13., DIM);
+        text(
+            &p,
+            side - 48.,
+            136.,
+            &s.objects.len().to_string(),
+            13.,
+            TEAL,
+        );
+        let r = boxAt(16., 157., side - 32., 32.);
+        fill(&p, r, 5, C::from_rgb(14, 28, 41));
+        ui.visuals_mut().override_text_color = Some(WHITE);
+        ui.put(
+            r.shrink2(vec2(9., 5.)),
+            TextEdit::singleline(&mut self.find)
+                .hint_text(RichText::new("搜索表和视图").color(DIM))
+                .frame(Frame::NONE)
+                .font(FontId::proportional(14.)),
+        );
+        ui.visuals_mut().override_text_color = Some(INK);
+        let mut list =
+            ui.new_child(UiBuilder::new().max_rect(boxAt(9., 199., side - 18., h - 352.)));
+        let mut pick = None;
+        ScrollArea::vertical()
+            .id_salt("tables")
+            .show(&mut list, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.;
+                for (i, obj) in s.objects.iter().enumerate() {
+                    if !obj.name.to_lowercase().contains(&self.find.to_lowercase()) {
+                        continue;
+                    }
+                    let (r, res) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
+                    let p = p.with_clip_rect(ui.clip_rect());
+                    let active = obj.name == s.view.table;
+                    if active {
+                        fill(&p, r, 5, C::from_rgb(23, 76, 78))
+                    } else if res.hovered() {
+                        fill(&p, r, 5, C::from_rgb(37, 55, 70))
+                    }
+                    let c = if active { TEAL } else { DIM };
+                    if obj.kind == "view" {
+                        p.circle_stroke(pos2(r.left() + 19., r.center().y), 6., (1., c));
+                        p.circle_filled(pos2(r.left() + 19., r.center().y), 2.5, c);
+                    } else {
+                        tableIcon(&p, r.left() + 12., r.center().y, c);
+                    }
+                    clip(
+                        &p,
+                        r.shrink2(vec2(5., 0.)).with_min_x(r.left() + 37.),
+                        &obj.name,
+                        14.,
+                        if active {
+                            TEAL
+                        } else {
+                            C::from_rgb(215, 226, 234)
+                        },
+                    );
+                    if res
+                        .on_hover_text(format!("{} · {}", obj.kind, obj.name))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        pick = Some(i)
+                    }
+                }
+            });
+        if let Some(i) = pick {
+            s.run(|a| a.select(i))
+        }
+        line(
+            &p,
+            16.,
+            h - 144.,
+            side - 16.,
+            h - 144.,
+            C::from_rgb(51, 71, 85),
+        );
+        for (y, label, a) in [
+            (h - 115., "恢复备份", RestorePick),
+            (h - 78., "备份设置", Settings),
+            (h - 41., "快捷键帮助", Help),
+        ] {
+            let res = hit(ui, boxAt(15., y - 15., side - 30., 30.), label);
+            text(
+                &p,
+                24.,
+                y,
+                label,
+                14.,
+                if res.hovered() { TEAL } else { DIM },
+            );
+            text(
+                &p,
+                side - 64.,
+                y,
+                &if a == Settings {
+                    format!("{} 代", s.backups)
+                } else if a == RestorePick {
+                    "Ctrl R".into()
+                } else {
+                    "F1".into()
+                },
+                13.,
+                DIM,
+            );
+            if res.clicked() {
+                s.ask(a)
+            }
+        }
+    }
+    fn empty(&mut self, ui: &Ui, r: Rect) {
+        let p = ui.painter();
+        let mid = r.center() - vec2(0., 28.);
+        for i in -9i32..=9 {
+            for j in -3i32..=3 {
+                p.circle_filled(mid + vec2(i as f32 * 18., j as f32 * 18. - 54.), 1.4, LINE);
+            }
+        }
+        let logo = Rect::from_center_size(mid - vec2(0., 54.), vec2(78., 78.));
+        fill(p, logo, 21, NAV);
+        mark(p, logo.center().x, logo.center().y, 23., TEAL);
+        let at = |y, w, h| Rect::from_center_size(mid + vec2(0., y), vec2(w, h));
+        centered(p, at(30., 400., 44.), "打开本地 SQLite 数据库", 25., INK);
+        centered(
+            p,
+            at(71., 500., 28.),
+            "拖入文件或选择路径，默认以只读模式打开",
+            15.,
+            MUTED,
+        );
+        if button(ui, at(130., 174., 42.), "选择数据库文件", true) {
+            openFile(&mut self.s)
+        }
+        if hit(ui, at(180., 160., 30.), "path").clicked() {
+            self.s.ask(Open)
+        }
+        centered(p, at(180., 160., 30.), "输入文件路径", 14., ACCENT);
+    }
+    fn content(&mut self, ui: &mut Ui, x: f32, w: f32, h: f32) {
+        let p = ui.painter().clone();
+        let s = &mut self.s;
+        let l = x + 24.;
+        let end = w - 24.;
+        let mode = s.mode();
+        let c = match mode {
+            Mode::Read => MUTED,
+            Mode::Safe => ACCENT,
+            Mode::Full => RED,
+        };
+        tableIcon(&p, l, 31., ACCENT);
+        let file = boxAt(l + 25., 10., w - l - 380., 42.);
+        clip(&p, file, &s.name(), 17., INK);
+        if let Some(db) = &s.db {
+            hit(ui, file, "pathTip").on_hover_text(db.path.display().to_string());
+        }
+        let m = boxAt(end - 250., 14., 119., 34.);
+        fill(
+            &p,
+            m,
+            7,
+            if mode == Mode::Full {
+                C::from_rgb(255, 234, 232)
+            } else {
+                SURFACE
+            },
+        );
+        p.circle_filled(pos2(m.left() + 13., 31.), 3.5, c);
+        centered(&p, m, mode.label(), 14., c);
+        let x0 = m.right() - 16.;
+        line(&p, x0 - 4., 30., x0, 34., c);
+        line(&p, x0, 34., x0 + 4., 30., c);
+        if hit(ui, m, "mode").clicked() {
+            s.ask(Switch)
+        }
+        if button(
+            ui,
+            boxAt(end - 119., 14., 119., 34.),
+            &format!("保存修改  {}", s.pending()),
+            s.pending() > 0,
+        ) {
+            s.ask(Review)
+        }
+        line(&p, x, 62., w, 62., LINE);
+        let title = if !s.view.query.is_empty() {
+            "查询结果"
+        } else if s.view.table.is_empty() {
+            "空数据库"
+        } else {
+            &s.view.table
+        };
+        heading(
+            &p.with_clip_rect(boxAt(l, 74., end - l - 310., 44.)),
+            l,
+            94.,
+            title,
+            24.,
+            INK,
+        );
+        for (i, (t, a)) in [
+            ("新建表", Table),
+            ("追加列", Column),
+            ("索引", Index),
+            ("SQL 查询", Query),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if button(
+                ui,
+                boxAt(end - 301. + i as f32 * 76., 79., 72., 32.),
+                t,
+                false,
+            ) {
+                s.ask(a)
+            }
+        }
+        for (i, t) in ["数据", "结构"].iter().enumerate() {
+            let r = boxAt(l + i as f32 * 64., 121., 52., 39.);
+            let active = s.view.query.is_empty() && s.view.schema == (i == 1);
+            centered(&p, r, t, 15., if active { ACCENT } else { MUTED });
+            if active {
+                fill(&p, boxAt(r.left(), 157., 52., 3.), 1, ACCENT)
+            }
+            if hit(ui, r, t).clicked() {
+                s.run(|a| a.tab(i == 1))
+            }
+        }
+        if button(
+            ui,
+            boxAt(l + 138., 124., 90., 29.),
+            if mode == Mode::Full {
+                "管理结构"
+            } else {
+                "结构定义"
+            },
+            false,
+        ) {
+            s.ask(Structure)
+        }
+        if mode == Mode::Full && button(ui, boxAt(l + 237., 124., 88., 29.), "写入 SQL", false) {
+            s.ask(Write)
+        }
+        for (i, t) in ["撤销", "重做", "放弃"].iter().enumerate() {
+            let r = boxAt(end - 156. + i as f32 * 52., 122., 52., 36.);
+            let res = hit(ui, r, t);
+            centered(&p, r, t, 14., if res.hovered() { ACCENT } else { MUTED });
+            if res.clicked() {
+                match i {
+                    2 => s.ask(Discard),
+                    _ => s.run(|a| a.history(i == 1)),
+                }
+            }
+        }
+        line(&p, l, 160., end, 160., LINE);
+        let filter = boxAt(l, 175., (end - l - 259.).min(345.), 34.);
+        fill(&p, filter, 6, SURFACE);
+        border(&p, filter, 6, LINE);
+        p.circle_stroke(pos2(l + 16., 190.), 5., (1.5, MUTED));
+        line(&p, l + 20., 194., l + 25., 199., MUTED);
+        clip(
+            &p,
+            filter.with_min_x(l + 34.),
+            if s.view.filter.is_empty() {
+                "筛选当前表    F3"
+            } else {
+                &s.view.filter
+            },
+            14.,
+            MUTED,
+        );
+        if hit(ui, filter, "filter").clicked() {
+            s.ask(Filter)
+        }
+        for (i, (t, a)) in [
+            ("＋ 新增", Insert),
+            (
+                if s.cellAction() == Inspect {
+                    "查看"
+                } else {
+                    "编辑"
+                },
+                s.cellAction(),
+            ),
+            ("删除", Delete),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if button(
+                ui,
+                boxAt(end - 231. + i as f32 * 79., 175., 73., 34.),
+                t,
+                false,
+            ) {
+                s.ask(a)
+            }
+        }
+        let gridRect = boxAt(l, 224., end - l, h - 316.);
+        border(&p, gridRect, 6, LINE);
+        let mut gridUi = ui.new_child(UiBuilder::new().max_rect(gridRect.shrink(1.)));
+        gridUi.set_clip_rect(gridRect.shrink(1.));
+        let mut sort = None;
+        let mut edit = false;
+        let reveal = self.reveal;
+        self.reveal = false;
+        let visible = gridRect.width() - 61.;
+        let space = gridRect.height() - 46.;
+        let rowH = space / (space / 36.).floor().max(1.);
+        let mut widths: Vec<f32> = s
+            .grid
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let n = s
+                    .grid
+                    .rows
+                    .iter()
+                    .take(30)
+                    .map(|r| unicode_width::UnicodeWidthStr::width(display(&r[i]).as_str()))
+                    .max()
+                    .unwrap_or(0)
+                    .max(unicode_width::UnicodeWidthStr::width(c.name.as_str()) + 3);
+                (n as f32 * 8. + 30.).clamp(92., 300.)
+            })
+            .collect();
+        let extra = (visible - widths.iter().sum::<f32>()).max(0.) / widths.len().max(1) as f32;
+        for width in &mut widths {
+            *width += extra
+        }
+        let total = widths.iter().sum::<f32>() + 50.;
+        ScrollArea::both()
+            .id_salt(s.revision)
+            .auto_shrink([false, false])
+            .show_viewport(&mut gridUi, |ui, view| {
+                let start = ui.cursor().min;
+                ui.set_min_size(vec2(total, 43. + s.grid.rows.len() as f32 * rowH));
+                let p = ui.painter().clone();
+                for (i, row) in s.grid.rows.iter().enumerate() {
+                    let y = start.y + 43. + i as f32 * rowH;
+                    let r = boxAt(start.x, y, total, rowH);
+                    if !p.clip_rect().intersects(r) && !(reveal && i == s.row) {
+                        continue;
+                    }
+                    if i == s.row {
+                        fill(&p, r, 0, C::from_rgb(238, 249, 246))
+                    } else if i % 2 == 1 {
+                        fill(&p, r, 0, C::from_rgb(250, 251, 252))
+                    }
+                    centered(
+                        &p,
+                        boxAt(start.x, y, 50., rowH),
+                        &format!("{}{}", s.rowMark(i), s.view.page * PAGE + i + 1),
+                        13.,
+                        MUTED,
+                    );
+                    let mut x = start.x + 50.;
+                    for (j, v) in row.iter().enumerate() {
+                        let r = boxAt(x, y, widths[j], rowH);
+                        let res = ui.interact(r, Id::unique(("cell", i, j)), Sense::click());
+                        if res.clicked() {
+                            s.row = i;
+                            s.col = j
+                        }
+                        if res.double_clicked() {
+                            edit = true
+                        }
+                        if i == s.row && j == s.col {
+                            fill(&p, r, 0, MINT);
+                            border(&p, r, 1, ACCENT);
+                            if reveal {
+                                ui.scroll_to_rect(r.expand2(vec2(0., 44.)), None)
+                            }
+                        }
+                        let value = display(v);
+                        clip(
+                            &p,
+                            r.shrink2(vec2(11., 0.)),
+                            &clean(&value),
+                            14.,
+                            if matches!(v, rusqlite::types::Value::Null) {
+                                MUTED
+                            } else {
+                                INK
+                            },
+                        );
+                        if value.len() > 14 {
+                            res.on_hover_text(value.chars().take(800).collect::<String>());
+                        }
+                        x += widths[j]
+                    }
+                    line(&p, r.left(), r.bottom(), r.right(), r.bottom(), LINE);
+                }
+                let y = start.y + view.min.y;
+                fill(&p, boxAt(start.x, y, total, 43.), 0, SURFACE);
+                centered(&p, boxAt(start.x, y, 50., 43.), "#", 13., MUTED);
+                let mut x = start.x + 50.;
+                for (j, c) in s.grid.columns.iter().enumerate() {
+                    let r = boxAt(x, y, widths[j], 43.);
+                    let key = if c.pk { "  PK" } else { "" };
+                    let order = match s.view.sort {
+                        Some((i, d)) if i == j => {
+                            if d {
+                                "  ↓"
+                            } else {
+                                "  ↑"
+                            }
+                        }
+                        _ => "",
+                    };
+                    clip(
+                        &p,
+                        r.shrink2(vec2(10., 0.)),
+                        &format!("{}{key}{order}", c.name),
+                        14.,
+                        if c.pk { ACCENT } else { INK },
+                    );
+                    line(&p, x, y + 12., x, y + 31., LINE);
+                    if hit(ui, r, &format!("sort{j}"))
+                        .on_hover_text(format!("{}  {}", c.name, c.kind))
+                        .clicked()
+                    {
+                        sort = Some(j)
+                    }
+                    x += widths[j]
+                }
+                line(&p, start.x, y + 43., start.x + total, y + 43., LINE);
+            });
+        if let Some(i) = sort {
+            s.browse(move |a| a.sort(i))
+        }
+        if edit {
+            s.ask(s.cellAction())
+        }
+        if s.grid.rows.is_empty() {
+            centered(&p, gridRect, "暂无数据", 16., MUTED)
+        }
+        let y = h - 61.;
+        text(
+            &p,
+            l,
+            y,
+            &format!(
+                "本页 {} 行    ·    {} 列",
+                s.grid.rows.len(),
+                s.grid.columns.len()
+            ),
+            14.,
+            MUTED,
+        );
+        if button(ui, boxAt(end - 217., y - 15., 68., 30.), "上一页", false) {
+            s.browse(|a| a.page(false))
+        }
+        centered(
+            &p,
+            boxAt(end - 148., y - 15., 80., 30.),
+            &format!("第 {} 页", s.view.page + 1),
+            14.,
+            INK,
+        );
+        if button(ui, boxAt(end - 68., y - 15., 68., 30.), "下一页", false) {
+            s.browse(|a| a.page(true))
+        }
+    }
+}
+
+fn dialog(ctx: &Context, s: &mut Session) {
+    let Some(f) = s.form.as_mut() else { return };
+    let plainEnter = matches!(
+        f.action,
+        Switch
+            | Settings
+            | Filter
+            | Open
+            | Help
+            | Inspect
+            | Review
+            | Confirm
+            | Structure
+            | RestorePick
+            | RestoreCheck
+            | RestoreConfirm
+    );
+    let keyboardSubmit = !f.initial
+        && ctx.input(|i| {
+            i.events.iter().any(|e| {
+            matches!(e, Event::Key {key: Key::Enter, pressed: true, repeat: false, modifiers, ..}
+                    if plainEnter || modifiers.command)
+        })
+        });
+    let mut submit = false;
+    let mut cancel = false;
+    let result = Modal::new(Id::unique(("form", f.action as u8)))
+        .frame(Frame::new().fill(WHITE).inner_margin(24).corner_radius(12))
+        .show(ctx, |ui| {
+            ui.set_width(470.);
+            ui.label(RichText::new(&f.title).size(21.).strong());
+            ui.add_space(12.);
+            ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.55)
+                .show(ui, |ui| {
+                    if f.action == Structure {
+                        Frame::new()
+                            .fill(SURFACE)
+                            .corner_radius(7)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.set_width(433.);
+                                ui.label(RichText::new(&f.note).monospace().size(14.).color(INK));
+                            });
+                    } else if f.action != Switch {
+                        ui.label(RichText::new(&f.note).color(MUTED).size(14.));
+                    }
+                    ui.add_space(10.);
+                    for (i, (k, v)) in f.fields.iter_mut().enumerate() {
+                        if !f.choices.is_empty() {
+                            for (idx, item) in f.choices.iter().enumerate() {
+                                let num = (idx + 1).to_string();
+                                let (r, res) =
+                                    ui.allocate_exact_size(vec2(458., 36.), Sense::click());
+                                if res.clicked()
+                                    || ui.input(|i| {
+                                        i.events
+                                            .iter()
+                                            .any(|e| matches!(e,Event::Text(t) if t==&num))
+                                    })
+                                {
+                                    *v = num.clone()
+                                }
+                                let active = v == &num;
+                                let c = if f.action == Structure && idx >= 2 {
+                                    RED
+                                } else {
+                                    ACCENT
+                                };
+                                let p = ui.painter();
+                                fill(
+                                    p,
+                                    r,
+                                    6,
+                                    if active || res.hovered() {
+                                        SURFACE
+                                    } else {
+                                        WHITE
+                                    },
+                                );
+                                border(p, r, 6, if active { c } else { LINE });
+                                text(p, r.left() + 14., r.center().y, &num, 14., MUTED);
+                                clip(
+                                    p,
+                                    r.with_min_x(r.left() + 43.),
+                                    item,
+                                    15.,
+                                    if active { c } else { INK },
+                                );
+                                res.on_hover_cursor(CursorIcon::PointingHand);
+                            }
+                            continue;
+                        }
+                        ui.label(RichText::new(&*k).size(14.));
+                        if f.action == Switch {
+                            for (key, label, hint) in [
+                                ("1", "只读", "浏览、筛选和查询，禁止保存"),
+                                ("2", "安全编辑", "编辑数据，受限地新增表、列和索引"),
+                                ("3", "完全放行", "允许破坏性 SQL，保存前仍需两次确认"),
+                            ] {
+                                let (r, res) =
+                                    ui.allocate_exact_size(vec2(458., 58.), Sense::click());
+                                if res.clicked()
+                                    || ui.input(|i| {
+                                        i.key_pressed(match key {
+                                            "1" => Key::Num1,
+                                            "2" => Key::Num2,
+                                            _ => Key::Num3,
+                                        })
+                                    })
+                                {
+                                    *v = key.into()
+                                }
+                                let active = v == key;
+                                let p = ui.painter();
+                                let c = if key == "3" { RED } else { ACCENT };
+                                fill(
+                                    p,
+                                    r,
+                                    7,
+                                    if active || res.hovered() {
+                                        SURFACE
+                                    } else {
+                                        WHITE
+                                    },
+                                );
+                                border(p, r, 7, if active { c } else { LINE });
+                                let center = pos2(r.left() + 20., r.center().y);
+                                p.circle_stroke(center, 7., (1., if active { c } else { MUTED }));
+                                if active {
+                                    p.circle_filled(center, 4., c);
+                                }
+                                text(
+                                    p,
+                                    r.left() + 39.,
+                                    r.top() + 17.,
+                                    label,
+                                    15.,
+                                    if active { c } else { INK },
+                                );
+                                text(p, r.left() + 39., r.top() + 39., hint, 13., MUTED);
+                                res.on_hover_cursor(CursorIcon::PointingHand);
+                                ui.add_space(4.);
+                            }
+                        } else {
+                            let multiline =
+                                matches!(f.action, Query | Write | Edit) || v.contains('\n');
+                            let widget = if multiline {
+                                TextEdit::multiline(v).desired_rows(5)
+                            } else {
+                                TextEdit::singleline(v)
+                            };
+                            let res = ui.add(
+                                widget
+                                    .font(FontId::proportional(16.))
+                                    .margin(7)
+                                    .desired_width(450.),
+                            );
+                            if f.initial && i == 0 {
+                                res.request_focus()
+                            }
+                        }
+                        ui.add_space(8.);
+                    }
+                    f.initial = false;
+                    if !s.error.is_empty() {
+                        ui.colored_label(RED, &s.error);
+                    }
+                });
+            ui.add_space(14.);
+            ui.horizontal(|ui| {
+                let danger = matches!(
+                    f.action,
+                    Quit | Discard
+                        | Delete
+                        | Confirm
+                        | RestoreConfirm
+                        | DropTable
+                        | DropColumn
+                        | DropIndex
+                );
+                submit = ui
+                    .add_sized(
+                        [135., 36.],
+                        Button::new(RichText::new(f.accept()).color(WHITE).size(15.))
+                            .fill(if danger { RED } else { ACCENT }),
+                    )
+                    .clicked();
+                cancel = ui
+                    .add_sized([84., 36.], Button::new(RichText::new("取消").size(15.)))
+                    .clicked();
+            });
+        });
+    if cancel || result.should_close() {
+        s.cancel()
+    } else if submit || keyboardSubmit {
+        s.submitInteractive()
+    }
+}
+impl eframe::App for Workspace {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.render(ui)
+    }
+}
+impl Workspace {
+    fn render(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if self.s.poll() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose)
+            }
+            let job = self.s.job.as_mut().unwrap();
+            let area = ctx.content_rect();
+            fill(ui.painter(), area, 0, SURFACE);
+            centered(ui.painter(), area, job.label, 19., INK);
+            let r = Rect::from_center_size(area.center() + vec2(0., 56.), vec2(160., 36.));
+            if job.cancellable()
+                && (button(ui, r, "取消查询   Esc", false)
+                    || ctx.input(|i| i.key_pressed(Key::Escape)))
+            {
+                job.cancel()
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.s.quit && self.s.pending() > 0 {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.s.requestQuit()
+        }
+        self.shortcuts(ui);
+        let r = ctx.content_rect();
+        let (w, h) = (r.width(), r.height());
+        let side = (w * 0.195).clamp(184., 254.);
+        let p = ui.painter().clone();
+        fill(&p, r, 0, WHITE);
+        self.side(ui, side, h);
+        if self.s.db.is_some() {
+            self.content(ui, side, w, h)
+        } else {
+            self.empty(ui, boxAt(side, 0., w - side, h - 32.))
+        }
+        let s = &mut self.s;
+        fill(&p, boxAt(side, h - 32., w - side, 32.), 0, SURFACE);
+        line(&p, side, h - 32., w, h - 32., LINE);
+        let msg = if !s.error.is_empty() {
+            &s.error
+        } else if let Some(note) = s.queueNotice() {
+            note
+        } else if !s.message.is_empty() {
+            &s.message
+        } else if s.pending() > 0 {
+            "修改仅保存在内存中"
+        } else {
+            "本地工作区"
+        };
+        let status = boxAt(side + 23., h - 32., w - side - 218., 32.);
+        clip(
+            &p,
+            status,
+            msg,
+            13.,
+            if s.error.is_empty() { ACCENT } else { RED },
+        );
+        hit(ui, status, "status").on_hover_text(msg);
+        text(
+            &p,
+            w - 175.,
+            h - 16.,
+            &format!("SQLite {}   ·   本地", rusqlite::version()),
+            13.,
+            MUTED,
+        );
+        dialog(&ctx, s);
+        if s.job.is_some() {
+            ctx.request_repaint()
+        }
+        if s.quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn frame(ctx: &Context, app: &mut Workspace, events: Vec<Event>) {
+        let modifiers = match events.first() {
+            Some(Event::Key { modifiers, .. }) => *modifiers,
+            _ => Modifiers::NONE,
+        };
+        let mut events = events;
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        let input = RawInput {
+            screen_rect: Some(boxAt(0., 0., 1160., 740.)),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.render(ui));
+        while app.s.poll() {
+            std::thread::sleep(std::time::Duration::from_millis(1))
+        }
+    }
+    fn key(ctx: &Context, app: &mut Workspace, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            )
+        }
+        frame(ctx, app, vec![]);
+    }
+    fn click(ctx: &Context, app: &mut Workspace, pos: Pos2) {
+        frame(ctx, app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+        }
+        frame(ctx, app, vec![]);
+    }
+    #[test]
+    fn guiEditAndSave() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grid.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO items VALUES(1,'abc')").unwrap();
+        let mut app = Workspace {
+            s: Session::new(Some(path.clone())),
+            find: String::new(),
+            reveal: false,
+        };
+        let ctx = Context::default();
+        fonts(&ctx);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![])
+        }
+        click(&ctx, &mut app, pos2(940., 32.));
+        assert_eq!(app.s.form.as_ref().unwrap().action, Switch);
+        key(&ctx, &mut app, Key::Num2, Modifiers::NONE);
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.s.mode(), Mode::Safe);
+        click(&ctx, &mut app, pos2(900., 284.));
+        assert_eq!(app.s.col, 1);
+        key(&ctx, &mut app, Key::F4, Modifiers::NONE);
+        assert_eq!(app.s.form.as_ref().unwrap().action, Edit);
+        frame(&ctx, &mut app, vec![Event::Text("x".into())]);
+        key(&ctx, &mut app, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(app.s.pending(), 1, "{}", app.s.error);
+        key(&ctx, &mut app, Key::S, Modifiers::COMMAND);
+        assert_eq!(app.s.form.as_ref().unwrap().action, Review);
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.s.form.as_ref().unwrap().action, Confirm);
+        let read = || {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT name FROM items", [], |r| r.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(read(), "abc");
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(read(), "abcx", "{}", app.s.error);
+        assert!(dir.path().join("grid.db.bak1").is_file());
+    }
+}

@@ -1,0 +1,36 @@
+#![allow(non_snake_case)]
+mod backup;
+mod database;
+mod gui;
+mod session;
+mod tui;
+mod worker;
+use anyhow::{Result, ensure};
+fn main() -> Result<()> {
+    let mut terminal = ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+        || (cfg!(target_os = "linux")
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none());
+    let mut path = None;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--tui" {
+            terminal = true
+        } else if arg == "--gui" {
+            terminal = false
+        } else {
+            ensure!(path.is_none(), "一次只能打开一个文件");
+            path = Some(arg.into())
+        }
+    }
+    let state = session::Session::new(path);
+    if terminal {
+        tui::run(state)
+    } else {
+        gui::run(state)
+    }
+}
+
+#[cfg(test)]
+mod tests;

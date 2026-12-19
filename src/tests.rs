@@ -1,0 +1,544 @@
+use crate::{
+    database::{Mode, display},
+    session::{Action::*, Session},
+};
+use rusqlite::Connection;
+use tempfile::TempDir;
+fn fixture() -> (TempDir, Session) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    Connection::open(&path).unwrap().execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY,v TEXT);INSERT INTO items VALUES(1,'old'),(2,'more');").unwrap();
+    let s = Session::new(Some(path));
+    assert!(s.error.is_empty(), "{}", s.error);
+    (dir, s)
+}
+fn ok(s: &Session) {
+    assert!(s.error.is_empty(), "{}", s.error)
+}
+fn safe(s: &mut Session) {
+    s.db.as_mut().unwrap().switch(Mode::Safe).unwrap()
+}
+fn edit(s: &mut Session, text: &str) {
+    s.col = 1;
+    s.ask(Edit);
+    ok(s);
+    s.form.as_mut().unwrap().fields[0].1 = text.into();
+    s.submit();
+    ok(s)
+}
+fn check(s: &mut Session) {
+    s.ask(Review);
+    ok(s);
+    s.submit();
+    ok(s);
+    assert_eq!(s.form.as_ref().unwrap().action, Confirm)
+}
+fn read(d: &TempDir, name: &str) -> String {
+    Connection::open(d.path().join(name))
+        .unwrap()
+        .query_row("SELECT v FROM items WHERE id=1", [], |r| r.get(0))
+        .unwrap()
+}
+#[test]
+fn protected() {
+    let (_d, mut s) = fixture();
+    for a in [Edit, Delete, Insert, Table, Column, Write] {
+        s.ask(a);
+        assert!(s.form.is_none())
+    }
+    safe(&mut s);
+    s.ask(Edit);
+    assert!(s.form.is_none());
+    s.ask(Write);
+    assert!(s.form.is_none());
+    for sql in [
+        "ATTACH ':memory:' AS other",
+        "SELECT 1; DELETE FROM items",
+        "PRAGMA user_version=9",
+        "DELETE FROM items RETURNING *",
+    ] {
+        s.ask(Query);
+        s.form.as_mut().unwrap().fields[0].1 = sql.into();
+        s.submit();
+        assert!(!s.error.is_empty(), "{sql}");
+        s.cancel()
+    }
+}
+#[test]
+fn saveAndRotate() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    for t in ["a", "b", "c", "d"] {
+        edit(&mut s, t);
+        check(&mut s);
+        s.submit();
+        ok(&s)
+    }
+    for (file, value) in [
+        ("test.db", "d"),
+        ("test.db.bak1", "c"),
+        ("test.db.bak2", "b"),
+        ("test.db.bak3", "a"),
+    ] {
+        assert_eq!(read(&d, file), value)
+    }
+    s.backups = 1;
+    edit(&mut s, "e");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&d, "test.db.bak"), "d")
+}
+#[test]
+fn cancelAndUndo() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "x' OR 1");
+    s.ask(Review);
+    s.cancel();
+    check(&mut s);
+    s.cancel();
+    assert_eq!(read(&d, "test.db"), "old");
+    assert!(!d.path().join("test.db.bak1").exists());
+    s.history(false).unwrap();
+    assert_eq!(s.pending(), 0);
+    s.history(true).unwrap();
+    assert_eq!(display(&s.grid.rows[0][1]), "x' OR 1");
+    assert_eq!(display(&s.grid.rows[1][1]), "more")
+}
+#[test]
+fn conflict() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "new");
+    check(&mut s);
+    Connection::open(d.path().join("test.db"))
+        .unwrap()
+        .execute_batch("UPDATE items SET v='external'")
+        .unwrap();
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(s.pending(), 1);
+    assert_eq!(read(&d, "test.db"), "external");
+}
+#[test]
+fn unrelatedBackup() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "new");
+    check(&mut s);
+    let path = d.path().join("test.db.bak1");
+    std::fs::write(&path, "mine").unwrap();
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "mine");
+    assert_eq!(read(&d, "test.db"), "old")
+}
+#[test]
+fn wal() {
+    let (d, mut s) = fixture();
+    let path = d.path().join("test.db");
+    drop(s.db.take());
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL;UPDATE items SET v='wal'")
+        .unwrap();
+    s.open(&path).unwrap();
+    safe(&mut s);
+    edit(&mut s, "new");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&d, "test.db.bak1"), "wal");
+}
+#[test]
+fn schemaAndRaw() {
+    let (_d, mut s) = fixture();
+    safe(&mut s);
+    for (a, name) in [(Column, "new column"), (Index, "ix"), (Table, "sample")] {
+        s.ask(a);
+        s.form.as_mut().unwrap().fields[0].1 = name.into();
+        s.submit();
+        ok(&s);
+    }
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    for sql in [
+        "COMMIT",
+        "ATTACH ':memory:' AS x",
+        "VACUUM",
+        "PRAGMA journal_mode=WAL",
+        "UPDATE items SET v=1;DELETE FROM items",
+    ] {
+        s.ask(Write);
+        s.form.as_mut().unwrap().fields[0].1 = sql.into();
+        s.submit();
+        assert!(!s.error.is_empty(), "{sql}");
+        s.cancel()
+    }
+    s.ask(Write);
+    s.form.as_mut().unwrap().fields[0].1 = "DROP TABLE sample".into();
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    ok(&s)
+}
+
+#[test]
+fn foreignKeysAndTriggers() {
+    for schema in [
+        "CREATE TABLE child(x REFERENCES items(id) ON DELETE CASCADE);INSERT INTO child VALUES (1)",
+        "CREATE TRIGGER on_delete AFTER DELETE ON items BEGIN UPDATE items SET v='trigger'; END;",
+    ] {
+        let (d, mut s) = fixture();
+        let path = d.path().join("test.db");
+        drop(s.db.take());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(schema)
+            .unwrap();
+        s.open(&path).unwrap();
+        safe(&mut s);
+        let i = s.objects.iter().position(|o| o.name == "items").unwrap();
+        s.select(i).unwrap();
+        s.ask(Delete);
+        s.submit();
+        assert!(!s.error.is_empty());
+        assert_eq!(s.pending(), 0);
+        assert_eq!(read(&d, "test.db"), "old")
+    }
+}
+#[test]
+fn rowLifecycle() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    s.ask(Insert);
+    s.form.as_mut().unwrap().fields[1].1 = "text:001".into();
+    s.submit();
+    ok(&s);
+    assert_eq!(display(&s.grid.rows[2][1]), "001");
+    s.row = 1;
+    s.ask(Delete);
+    s.submit();
+    ok(&s);
+    assert_eq!(s.grid.rows.len(), 2);
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&d, "test.db"), "old");
+    assert_eq!(display(&s.grid.rows[1][1]), "001")
+}
+#[test]
+fn compositeAndQuotedIds() {
+    let (d, mut s) = fixture();
+    let path = d.path().join("test.db");
+    drop(s.db.take());
+    Connection::open(&path).unwrap().execute_batch("CREATE TABLE \"my\"\"table\"(a,b,c,PRIMARY KEY(a,c)) WITHOUT ROWID;INSERT INTO \"my\"\"table\" VALUES('x','test',1),('x','test',2)").unwrap();
+    s.open(&path).unwrap();
+    s.select(1).unwrap();
+    safe(&mut s);
+    edit(&mut s, "中文");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(display(&s.grid.rows[0][1]), "中文");
+    assert_eq!(display(&s.grid.rows[1][1]), "test")
+}
+#[test]
+fn largeDatabaseQueuesAndCommits() {
+    let (d, mut s) = fixture();
+    let path = d.path().join("test.db");
+    drop(s.db.take());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE payload(data BLOB); INSERT INTO payload VALUES(zeroblob(67108864));",
+    )
+    .unwrap();
+    s.open(&path).unwrap();
+    safe(&mut s);
+    s.col = 1;
+    s.ask(Edit);
+    s.form.as_mut().unwrap().fields[0].1 = "new".into();
+    s.submit();
+    ok(&s);
+    assert!(s.db.as_ref().unwrap().queued);
+    assert_eq!(s.pending(), 1);
+    assert_eq!(s.rowMark(0), "~");
+    assert_eq!(display(&s.grid.rows[0][1]), "new");
+    assert_eq!(read(&d, "test.db"), "old");
+    s.history(false).unwrap();
+    assert_eq!(display(&s.grid.rows[0][1]), "old");
+    s.history(true).unwrap();
+    s.ask(Review);
+    assert!(s.form.as_ref().unwrap().note.contains("尚未执行"));
+    s.submit();
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&d, "test.db"), "new");
+    assert_eq!(read(&d, "test.db.bak1"), "old");
+    s.select(1).unwrap();
+    assert!(display(&s.grid.rows[0][0]).contains("67108864"));
+}
+#[test]
+fn terminalLayouts() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (_d, mut s) = fixture();
+    for (w, h) in [(59, 8), (60, 16), (80, 24), (125, 36)] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for a in [Help, Switch, Query, Settings] {
+            s.ask(a);
+            t.draw(|f| crate::tui::draw(f, &s, true, 0)).unwrap();
+            s.cancel()
+        }
+    }
+}
+#[test]
+fn rejectDoesNotDiscardEarlierEdits() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "first");
+    s.ask(Insert);
+    s.form.as_mut().unwrap().fields[0].1 = "1".into();
+    s.submit();
+    assert!(!s.error.is_empty());
+    s.cancel();
+    assert_eq!(s.pending(), 1);
+    assert_eq!(display(&s.grid.rows[0][1]), "first");
+    edit(&mut s, "second");
+    s.history(false).unwrap();
+    assert_eq!(display(&s.grid.rows[0][1]), "first");
+    s.history(true).unwrap();
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&d, "test.db"), "second");
+    assert_eq!(read(&d, "test.db.bak1"), "old")
+}
+#[test]
+fn editedBackupBlocksSave() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "A");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    let backup = d.path().join("test.db.bak1");
+    std::fs::write(&backup, b"externally replaced").unwrap();
+    edit(&mut s, "B");
+    check(&mut s);
+    s.submit();
+    assert!(s.error.contains("外部修改"));
+    assert_eq!(read(&d, "test.db"), "A");
+    assert_eq!(s.pending(), 1);
+    assert_eq!(std::fs::read(&backup).unwrap(), b"externally replaced")
+}
+#[test]
+fn fullModeProtectsTransaction() {
+    let (d, mut s) = fixture();
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.ask(Write);
+    s.form.as_mut().unwrap().fields[0].1 = "PRAGMA user_version = 32".into();
+    s.submit();
+    ok(&s);
+    let getVersion = || {
+        Connection::open(d.path().join("test.db"))
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(getVersion(), 0);
+    s.ask(Switch);
+    assert!(s.form.is_none());
+    check(&mut s);
+    assert_eq!(getVersion(), 0);
+    s.submit();
+    ok(&s);
+    assert_eq!(getVersion(), 32);
+    s.open(&d.path().join("test.db")).unwrap();
+    assert_eq!(s.mode(), Mode::Read)
+}
+#[test]
+fn recoverOldestGeneration() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    for name in ["A", "B", "C"] {
+        edit(&mut s, name);
+        check(&mut s);
+        s.submit();
+        ok(&s);
+    }
+    s.ask(RestorePick);
+    assert!(s.form.is_none());
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.ask(RestorePick);
+    ok(&s);
+    s.form.as_mut().unwrap().fields[0].1 = "3".into();
+    s.submit();
+    ok(&s);
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&d, "test.db"), "C");
+    assert_eq!(read(&d, "test.db.bak3"), "old");
+    s.submit();
+    ok(&s);
+    assert_eq!(s.mode(), Mode::Read);
+    assert_eq!(read(&d, "test.db"), "old");
+    assert_eq!(read(&d, "test.db.bak1"), "C");
+    assert_eq!(display(&s.grid.rows[0][1]), "old")
+}
+#[test]
+fn refuseChangedRestoreSource() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "A");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.ask(RestorePick);
+    s.submit();
+    s.submit();
+    s.cancel();
+    assert_eq!(read(&d, "test.db"), "A");
+    s.ask(RestorePick);
+    s.submit();
+    s.submit();
+    std::fs::write(d.path().join("test.db.bak1"), b"bad").unwrap();
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(read(&d, "test.db"), "A");
+}
+#[test]
+fn manageTable() {
+    let (_d, mut s) = fixture();
+    safe(&mut s);
+    s.ask(DropTable);
+    assert!(s.form.is_none());
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.ask(Structure);
+    s.form.as_mut().unwrap().fields[0].1 = "2".into();
+    s.submit();
+    ok(&s);
+    let fields = &mut s.form.as_mut().unwrap().fields;
+    fields[0].1 = "v".into();
+    fields[1].1 = "hello".into();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.grid.columns[1].name, "hello");
+    s.ask(DropColumn);
+    s.form.as_mut().unwrap().fields[0].1 = "hello".into();
+    s.submit();
+    ok(&s);
+    s.ask(RenameTable);
+    s.form.as_mut().unwrap().fields[0].1 = "renamed".into();
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(s.view.table, "renamed");
+    assert_eq!(s.grid.columns.len(), 1)
+}
+#[test]
+fn cancelQueryPreservesStagedRow() {
+    let (_d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "pending");
+    s.ask(Query);
+    s.form.as_mut().unwrap().fields[0].1 =
+        "WITH RECURSIVE t(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM t) SELECT sum(x) FROM t"
+            .into();
+    s.submitInteractive();
+    let start = std::time::Instant::now();
+    while s.poll() {
+        s.job.as_mut().unwrap().cancel();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(start.elapsed().as_secs() < 3)
+    }
+    assert!(s.error.contains("取消"));
+    assert_eq!(s.pending(), 1);
+    assert_eq!(display(&s.grid.rows[0][1]), "pending");
+    s.cancel();
+    s.ask(Query);
+    s.form.as_mut().unwrap().fields[0].1 = "SELECT v FROM items".into();
+    s.submitInteractive();
+    while s.poll() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    ok(&s);
+    assert_eq!(display(&s.grid.rows[0][0]), "pending");
+}
+#[test]
+fn restoreRejectsWalAndConflicts() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "A");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    let path = d.path().join("test.db");
+    drop(s.db.take());
+    let w = Connection::open(&path).unwrap();
+    w.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    s.open(&path).unwrap();
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.ask(RestorePick);
+    s.submit();
+    s.submit();
+    s.submit();
+    assert!(s.error.contains("WAL"), "{}", s.error);
+    assert_eq!(read(&d, "test.db"), "A");
+    s.ask(RestorePick);
+    s.submit();
+    s.submit();
+    w.execute_batch("UPDATE items SET v='new'").unwrap();
+    s.submit();
+    assert!(s.error.contains("提交修改"));
+    assert_eq!(read(&d, "test.db"), "new");
+}
+#[test]
+fn bigQueueErrorsRollBackAllWrites() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    s.db.as_mut().unwrap().queued = true;
+    edit(&mut s, "first");
+    s.ask(Insert);
+    s.form.as_mut().unwrap().fields[0].1 = "1".into();
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(read(&d, "test.db"), "old");
+    assert_eq!(s.pending(), 2);
+    s.cancel();
+    s.history(false).unwrap();
+    s.ask(Delete);
+    s.submit();
+    ok(&s);
+    assert_eq!(s.rowMark(0), "-");
+    s.history(false).unwrap();
+    assert_eq!(s.rowMark(0), "~");
+}
+
+#[test]
+fn commitBeyondPageCache() {
+    let (d, mut s) = fixture();
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.ask(Write);
+    s.form.as_mut().unwrap().fields[0].1 = "UPDATE items SET v=zeroblob(3145728) WHERE id=1".into();
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    let db = Connection::open(d.path().join("test.db")).unwrap();
+    let size: i64 = db
+        .query_row("SELECT length(v) FROM items WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(size, 3145728);
+    assert_eq!(read(&d, "test.db.bak1"), "old");
+}

@@ -1,0 +1,98 @@
+use crate::session::{Action::*, Session};
+use anyhow::Result;
+use std::{
+    sync::mpsc,
+    thread::{Builder, JoinHandle},
+};
+
+// The worker owns the entire live session, including the SQLite connections.
+// There is no second copy of the grid, transaction or undo stack.
+pub struct Job {
+    thread: JoinHandle<Session>,
+    interrupt: Option<rusqlite::InterruptHandle>,
+    pub label: &'static str,
+    cancelled: bool,
+}
+impl Job {
+    pub fn cancellable(&self) -> bool {
+        self.interrupt.is_some()
+    }
+    pub fn cancel(&mut self) {
+        if let Some(h) = &self.interrupt {
+            h.interrupt();
+            self.cancelled = true;
+        }
+    }
+}
+impl Session {
+    fn background(
+        &mut self,
+        label: &'static str,
+        read: bool,
+        task: impl FnOnce(&mut Session) + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        let interrupt = if read {
+            self.db.as_ref().map(|d| d.interrupt())
+        } else {
+            None
+        };
+        let (tx, rx) = mpsc::channel::<Session>();
+        let thread = Builder::new().name("sqliteWorker".into()).spawn(move || {
+            let mut state = rx.recv().expect("worker requires a session");
+            task(&mut state);
+            state
+        });
+        match thread {
+            Ok(thread) => {
+                tx.send(std::mem::take(self)).expect("worker ready");
+                self.job = Some(Job {
+                    thread,
+                    interrupt,
+                    label,
+                    cancelled: false,
+                });
+            }
+            Err(e) => self.error = e.to_string(),
+        }
+    }
+    pub fn poll(&mut self) -> bool {
+        if let Some(job) = self.job.as_mut() {
+            if !job.thread.is_finished() {
+                if job.cancelled {
+                    job.cancel()
+                }
+                return true;
+            }
+            let job = self.job.take().unwrap();
+            match job.thread.join() {
+                Ok(state) => {
+                    *self = state;
+                    if job.cancelled && !self.error.is_empty() {
+                        self.error = "已取消查询".into()
+                    }
+                }
+                Err(_) => self.error = "工作线程意外中止，请重新打开并检查文件".into(),
+            }
+        }
+        false
+    }
+    pub fn browse(&mut self, f: impl FnOnce(&mut Self) -> Result<()> + Send + 'static) {
+        self.background("正在读取数据", true, move |s| s.run(f))
+    }
+    pub fn submitInteractive(&mut self) {
+        let Some(f) = self.form.as_ref() else { return };
+        match f.action {
+            Query | Filter => self.background("正在查询", true, Session::submit),
+            Confirm => self.background("正在校验备份并写入", false, Session::submit),
+            RestoreConfirm => self.background("正在备份当前库并恢复", false, Session::submit),
+            Edit | Insert | Delete | Write | Column | Table | Index | RenameColumn
+            | RenameTable | DropColumn | DropTable | DropIndex => {
+                self.background("正在暂存修改", false, Session::submit)
+            }
+            _ => self.submit(),
+        }
+    }
+}
