@@ -1,5 +1,5 @@
 use crate::{
-    database::{Mode, PAGE, clean, display},
+    database::{Mode, PAGE, clean, preview},
     session::{Action, Session},
 };
 use Action::*;
@@ -59,7 +59,11 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         w - 26,
         1,
         25,
-        &format!("{}  /  {} 项暂存", mode.label(), s.pending()),
+        &if s.backupOnly() {
+            "备份只读".to_owned()
+        } else {
+            format!("{}  /  {} 项暂存", mode.label(), s.pending())
+        },
         style(if mode == Mode::Full { WARN } else { MINT }, BAR).bold(),
     );
     let sideW = if s.objects.is_empty() {
@@ -135,6 +139,8 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 "Ctrl+O  打开文件    Ctrl+K  新建数据库",
                 "默认只读    F1  快捷键",
             ]
+        } else if s.backupOnly() {
+            ["备份只读", "此备份没有数据表", "F6 查询    Ctrl+O 打开文件"]
         } else {
             [
                 "还没有数据表",
@@ -225,7 +231,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 .rows
                 .iter()
                 .take(25)
-                .map(|r| display(&r[j]).width())
+                .map(|r| preview(&r[j]).width())
                 .max()
                 .unwrap_or(0);
             sizes.push((longest.max(c.name.width() + 2) + 2).clamp(7, 26) as u16);
@@ -299,7 +305,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                     x + 1,
                     y,
                     size - 2,
-                    &display(&r[j]),
+                    &preview(&r[j]),
                     if mono && s.selected(first + n, j) {
                         style(fg, bg).reversed()
                     } else {
@@ -332,7 +338,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                     s.grid.columns.len(),
                     c.name,
                     c.kind,
-                    display(&row[s.col])
+                    preview(&row[s.col])
                 ),
                 style(MINT, BAR),
             );
@@ -357,7 +363,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     );
     let msg = if !s.error.is_empty() {
         &s.error
-    } else if s.anchor.is_some() {
+    } else if s.anchor.is_some() && s.mode() != Mode::Read {
         &range
     } else if let Some(note) = s.queueNotice() {
         note
@@ -394,6 +400,25 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 ("^Q", "退出"),
             ],
         );
+    } else if s.backupOnly() {
+        keys(
+            f,
+            Rect::new(0, h - 2, w, 1),
+            &[
+                ("F1", "帮助"),
+                if s.hasOriginal() {
+                    ("^R", "返回原库")
+                } else {
+                    ("^O", "打开")
+                },
+                ("F3", "筛选"),
+                ("F4", "查看"),
+                ("F5", "结构"),
+                ("F6", "查询"),
+                ("^X", "导出 CSV"),
+                ("^Q", "退出"),
+            ],
+        );
     } else {
         keys(
             f,
@@ -413,7 +438,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 ),
                 ("F5", "结构"),
                 ("F6", "SQL"),
-                ("^R", "恢复"),
+                ("^R", if s.hasOriginal() { "返回" } else { "备份" }),
                 ("^S", "保存"),
                 ("^Q", "退出"),
             ],
@@ -421,7 +446,11 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     }
     if let Some(form) = &s.form {
         let mw = (w - 6).min(if form.sql() { 100 } else { 78 });
-        let mh = (h - 2).min(if form.action == Settings { 15 } else { 24 });
+        let mh = (h - 2).min(match form.action {
+            Settings => 15,
+            BackupList => 12 + form.choices.len() as u16,
+            _ => 24,
+        });
         let r = Rect::new((w - mw) / 2, (h - mh) / 2, mw, mh);
         f.render_widget(Clear, r);
         f.render_widget(
@@ -478,13 +507,66 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             );
             return;
         }
+        if form.action == BackupList {
+            let active = form.fields[0]
+                .1
+                .parse::<usize>()
+                .unwrap_or(1)
+                .saturating_sub(1);
+            label(
+                f,
+                x,
+                y,
+                width,
+                "选择备份    ·    只读浏览",
+                style(MINT, BAR).bold(),
+            );
+            let count = (mh - 9) as usize;
+            let start = (active + 1).saturating_sub(count);
+            for (i, item) in form.choices.iter().enumerate().skip(start).take(count) {
+                let row = y + 2 + (i - start) as u16;
+                let bg = if i == active { ACTIVE } else { BG };
+                paint(f, Rect::new(x, row, width, 1), bg);
+                label(
+                    f,
+                    x + 1,
+                    row,
+                    4,
+                    &format!("{:02}", i + 1),
+                    style(if i == active { MINT } else { DIM }, bg),
+                );
+                label(
+                    f,
+                    x + 6,
+                    row,
+                    width - 6,
+                    item,
+                    style(if i == active { MINT } else { LIGHT }, bg),
+                );
+            }
+            label(
+                f,
+                x,
+                bottom - 2,
+                width,
+                "Ctrl+R 返回原库，文件还原由用户自行操作。",
+                style(DIM, BAR),
+            );
+            label(f, x, bottom - 1, width, &s.error, style(WARN, BAR));
+            keys(
+                f,
+                Rect::new(x - 1, bottom + 1, width + 2, 1),
+                &[("↑↓", "选择"), ("Enter", "只读打开"), ("Esc", "取消")],
+            );
+            return;
+        }
         let field = form.fields.get(form.focus);
         let textH = mh - if field.is_some() { 11 } else { 6 };
         let preview = if form.action == Table {
             textH
                 .saturating_sub(4)
                 .min(3 + (form.fields.len() as u16 - 3) / 2)
-        } else if form.action == Insert {
+        } else if matches!(form.action, Insert | Index | Column) {
             textH.saturating_sub(4).min(form.fields.len() as u16)
         } else {
             0
@@ -588,7 +670,11 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                     style(if active { MINT } else { DIM }, bg),
                 );
                 let text = if value.is_empty() {
-                    "（默认值）".into()
+                    if form.action == Insert {
+                        "（默认值）".into()
+                    } else {
+                        "—".into()
+                    }
                 } else {
                     value.chars().take(width as usize).collect::<String>()
                 };
@@ -754,6 +840,19 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
     }
     f.set_cursor_position((x + 6 + (col - left) as u16, y + (active - start) as u16));
     if s.error.is_empty() {
+        if form.sql() {
+            let (_, items) = crate::sql::suggestions(prefix, &s.objects, &s.grid.columns);
+            if !items.is_empty() {
+                label(
+                    f,
+                    x,
+                    r.bottom() - 5,
+                    width,
+                    &format!("F3 补全  {}  {}", items[0], items[1..].join("   ")),
+                    style(MINT, BAR),
+                );
+            }
+        }
         label(
             f,
             x,
@@ -790,6 +889,27 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
 
 fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
     let form = s.form.as_mut().unwrap();
+    if form.action == BackupList {
+        let selected = form.fields[0].1.parse::<usize>().unwrap_or(1);
+        let n = form.choices.len();
+        let next = match k.code {
+            K::Down | K::Tab => selected % n + 1,
+            K::Up | K::BackTab => (selected + n - 2) % n + 1,
+            K::Char(c @ '1'..='9') => (c as usize - '0' as usize).min(n),
+            K::Enter if k.kind == KeyEventKind::Press => {
+                s.submitInteractive();
+                return;
+            }
+            K::Esc => {
+                s.cancel();
+                return;
+            }
+            _ => return,
+        };
+        form.fields[0].1 = next.to_string();
+        *cursor = form.fields[0].1.len();
+        return;
+    }
     if form.action == Table {
         match k.code {
             K::Char(ch @ ('n' | 'd')) if k.modifiers.contains(M::CONTROL) => {
@@ -819,6 +939,15 @@ fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
             .find('\n')
             .map_or(value.len(), |n| *cursor + n);
         match k.code {
+            K::F(3) if form.action != Paste => {
+                let (len, items) =
+                    crate::sql::suggestions(&value[..*cursor], &s.objects, &s.grid.columns);
+                if let Some(item) = items.first() {
+                    value.replace_range(*cursor - len..*cursor, item);
+                    *cursor = *cursor - len + item.len();
+                }
+                return;
+            }
             K::F(2) => {
                 let indent = if form.action == Paste {
                     String::new()
@@ -947,12 +1076,14 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
             K::Char('v') => s.ask(Paste),
             K::Char('f') => s.ask(Fill),
             K::Char('g') => s.ask(Blob),
+            K::Char('w') => s.ask(CsvImport),
+            K::Char('x') => s.ask(CsvExport),
             K::Char('t') => s.ask(Script),
             K::Char('p') => s.ask(Plan),
             K::Char('s') => s.ask(Review),
             K::Char('d') => s.ask(Discard),
             K::Char('b') => s.ask(Settings),
-            K::Char('r') => s.ask(RestorePick),
+            K::Char('r') => s.ask(BackupList),
             K::Char('n') => s.ask(Insert),
             K::Char('e') => s.ask(Duplicate),
             K::Char('z') => s.run(|a| a.history(false)),
@@ -1052,6 +1183,9 @@ pub fn run(mut s: Session) -> Result<()> {
             let event = event::read()?;
             if let Event::Paste(text) = event {
                 if let Some(form) = s.form.as_mut() {
+                    if form.action == BackupList {
+                        continue;
+                    }
                     let text = if form.sql() {
                         text.replace("\r\n", "\n").replace('\r', "\n")
                     } else {

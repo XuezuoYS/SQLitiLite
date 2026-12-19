@@ -21,6 +21,9 @@ pub enum Action {
     BlobImport,
     BlobExport,
     ExportConfirm,
+    CsvImport,
+    CsvPreview,
+    CsvExport,
     Edit,
     Inspect,
     Structure,
@@ -29,9 +32,7 @@ pub enum Action {
     DropTable,
     DropColumn,
     DropIndex,
-    RestorePick,
-    RestoreCheck,
-    RestoreConfirm,
+    BackupList,
     Insert,
     Duplicate,
     Delete,
@@ -52,7 +53,7 @@ pub struct Form {
     target: Option<PathBuf>,
     pub choices: Vec<String>,
     sources: Vec<(PathBuf, String)>,
-    pub restore: Option<backup::Restore>,
+
     pub action: Action,
     pub title: String,
     pub note: String,
@@ -68,7 +69,7 @@ impl Form {
             target: None,
             choices: Vec::new(),
             sources: Vec::new(),
-            restore: None,
+
             action,
             title: title.into(),
             note: note.into(),
@@ -117,11 +118,11 @@ impl Form {
     }
     pub fn accept(&self) -> &'static str {
         match self.action {
-            Review | RestoreCheck | RestorePick | Create => "下一步",
+            Review | Create => "下一步",
             CreateConfirm => "确认创建",
             Settings => "保存设置",
             Structure if !self.choices.is_empty() => "下一步",
-            RestoreConfirm => "确认恢复",
+            BackupList => "只读打开",
             RenameTable | RenameColumn | DropColumn | DropTable | DropIndex => "暂存修改",
             Confirm => "确认写入",
             Edit | Insert | Delete | Table | Column | Index | Write => "暂存修改",
@@ -129,8 +130,8 @@ impl Form {
             Discard => "放弃修改",
             Query => "运行查询",
             Plan => "查看计划",
-            Script | Paste | Fill | BlobImport => "暂存修改",
-            Blob | BlobExport => "下一步",
+            Script | Paste | Fill | BlobImport | CsvPreview => "暂存修改",
+            Blob | BlobExport | CsvImport | CsvExport => "下一步",
             ExportConfirm => "确认导出",
             Recent => "载入查询",
             Open => "打开文件",
@@ -140,6 +141,7 @@ impl Form {
 }
 #[derive(Default)]
 pub struct Session {
+    original: Option<Box<Session>>,
     pub anchor: Option<(usize, usize)>,
     pub clipboard: String,
     pub job: Option<crate::worker::Job>,
@@ -246,6 +248,15 @@ impl Session {
     pub fn mode(&self) -> Mode {
         self.db.as_ref().map_or(Mode::Read, |d| d.mode)
     }
+    pub fn backupOnly(&self) -> bool {
+        self.db.as_ref().is_some_and(|d| d.backupOnly)
+    }
+    pub fn hasOriginal(&self) -> bool {
+        self.original.is_some()
+    }
+    pub fn unsaved(&self) -> bool {
+        self.pending() > 0 || self.original.as_ref().is_some_and(|s| s.pending() > 0)
+    }
     pub fn pending(&self) -> usize {
         self.db.as_ref().map_or(0, |d| d.changes.len())
     }
@@ -275,11 +286,12 @@ impl Session {
             .unwrap_or_else(|| "未打开数据库".into())
     }
     pub fn open(&mut self, path: &Path) -> Result<()> {
-        ensure!(self.pending() == 0, "请先保存或放弃修改");
+        ensure!(!self.unsaved(), "请先返回原库保存或放弃修改");
         let db = Database::open(path)?;
         if let Err(e) = self.reloadSettings() {
             self.message = format!("{e:#}");
         }
+        self.original = None;
         self.db = Some(db);
         self.view = View::default();
         self.form = None;
@@ -382,7 +394,7 @@ impl Session {
         self.refresh()
     }
     pub fn requestQuit(&mut self) {
-        if self.pending() > 0 {
+        if self.unsaved() {
             self.ask(Quit)
         } else {
             self.quit = true
@@ -397,7 +409,14 @@ impl Session {
     }
     pub fn ask(&mut self, a: Action) {
         self.run(|s| {
-            if matches!(a, Settings | Review | RestorePick) {
+            if a == BackupList
+                && let Some(mut original) = s.original.take()
+            {
+                original.backups = s.backups;
+                *s = *original;
+                return Ok(());
+            }
+            if matches!(a, Settings | Review) {
                 s.reloadSettings()?;
             }
             let next = s.makeForm(a)?;
@@ -417,7 +436,7 @@ impl Session {
         };
         match a {
             Create => {
-                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                ensure!(!self.unsaved(), "请先返回原库保存或放弃修改");
                 return Ok(field(
                     "1 / 2    新建数据库",
                     "输入新文件的路径，例如 notes.db。不会覆盖已有文件。",
@@ -426,7 +445,7 @@ impl Session {
                 ));
             }
             Open => {
-                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                ensure!(!self.unsaved(), "请先返回原库保存或放弃修改");
                 return Ok(field(
                     "打开数据库",
                     "只读打开现有 SQLite 文件",
@@ -437,7 +456,7 @@ impl Session {
             Help => {
                 return Ok(simple(
                     "快捷键",
-                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nCtrl+T  写入脚本     Ctrl+P  执行计划     Ctrl+G  BLOB\nShift+方向键  选区    Ctrl+C / V  复制 / 粘贴    Ctrl+F  填充\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
+                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nCtrl+T  写入脚本     Ctrl+P  执行计划     Ctrl+G  BLOB\nCtrl+W  导入 CSV     Ctrl+X  导出本页 CSV\nShift+方向键  选区    Ctrl+C / V  复制 / 粘贴    Ctrl+F  填充\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  查看备份 / 返回原库\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
                 ));
             }
             Settings => {
@@ -457,6 +476,10 @@ impl Session {
             _ => {}
         }
         let db = self.db.as_ref().context("请先打开数据库")?;
+        ensure!(
+            !db.backupOnly || !matches!(a, Switch | Review | BackupList),
+            "备份文件仅可只读浏览"
+        );
         if matches!(
             a,
             RenameTable | RenameColumn | DropColumn | DropTable | DropIndex
@@ -485,12 +508,23 @@ impl Session {
                 | Fill
                 | Paste
                 | BlobImport
+                | CsvImport
+                | CsvPreview
         ) {
             ensure!(db.mode != Mode::Read, "只读模式，按 F2 切换编辑模式")
         }
         if matches!(
             a,
-            Edit | Delete | Insert | Duplicate | Column | Index | Fill | Paste | BlobImport
+            Edit | Delete
+                | Insert
+                | Duplicate
+                | Column
+                | Index
+                | Fill
+                | Paste
+                | BlobImport
+                | CsvImport
+                | CsvPreview
         ) {
             ensure!(
                 self.grid.ordinary && !self.view.schema && self.view.query.is_empty(),
@@ -539,6 +573,18 @@ impl Session {
                 }
                 f
             }
+            CsvImport => field(
+                "导入 CSV",
+                "按表头向当前表追加新行，先预览再暂存。UTF-8，最多 8 MiB 和 4096 格（含表头）。\n使用 NULL、text:、hex: 输入特殊值，留空为空字符串。",
+                "源文件",
+                "",
+            ),
+            CsvExport => field(
+                "导出本页 CSV",
+                "导出当前页的显示值和列名，包含暂存预览。仅创建新文件。\n用电子表格打开不可信数据时请禁用公式。",
+                "目标文件",
+                "",
+            ),
             BlobImport => field(
                 "导入 BLOB",
                 "文件内容暂存到当前单元格，最大 8 MiB。保存数据库前不会写入。",
@@ -567,26 +613,31 @@ impl Session {
                 f.note = "输入只读查询，查看 SQLite 的索引与扫描计划。".into();
                 f
             }
-            RestorePick => {
-                ensure!(
-                    db.mode == Mode::Full && db.changes.is_empty(),
-                    "请先保存或放弃修改，再切到完全放行模式恢复"
-                );
-                let slots = backup::inventory(&db.path)?.slots;
-                ensure!(!slots.is_empty(), "当前数据库还没有本程序管理的备份");
+            BackupList => {
+                let slots = backup::browse(&db.path)?;
+                ensure!(!slots.is_empty(), "当前数据库还没有备份");
                 let mut f = field(
-                    "从备份恢复",
-                    "选择要恢复的备份，序号越小越新。",
+                    "查看备份",
+                    "只读打开，Ctrl+R 返回原库。需要还原时请自行处理文件。",
                     "备份序号",
                     "1",
                 );
                 f.choices = slots
                     .iter()
-                    .map(|(path, _)| {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
+                    .map(|(path, hash)| {
+                        let size = path
+                            .metadata()
+                            .map(|m| format!("{} KiB", m.len().div_ceil(1024)))
+                            .unwrap_or_else(|_| "文件缺失".into());
+                        format!(
+                            "{}    ·    {size}    ·    {}",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            if hash.is_empty() {
+                                "无清单"
+                            } else {
+                                "打开时校验"
+                            }
+                        )
                     })
                     .collect();
                 f.sources = slots;
@@ -651,7 +702,7 @@ impl Session {
                 "",
             ),
             Switch => {
-                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                ensure!(!self.unsaved(), "请先返回原库保存或放弃修改");
                 field(
                     "编辑模式",
                     "1  只读    2  安全编辑    3  完全放行\n完全放行允许破坏性 SQL。所有修改仍需两次确认。",
@@ -689,7 +740,7 @@ impl Session {
             }
             Query => field(
                 "SQL 查询",
-                "每次一条只读查询，结果分页显示。Ctrl+L 查看最近查询。",
+                "每次一条只读查询。F3 补全，Ctrl+L 查看最近查询。",
                 "SQL",
                 &if let Some(sql) = self.recent.first() {
                     sql.clone()
@@ -828,16 +879,29 @@ impl Session {
                     "",
                 );
                 f.field("类型 · TEXT / INTEGER / REAL / BLOB / NUMERIC", "TEXT");
+                if db.mode == Mode::Full {
+                    f.field("外键目标表 · 引用单列主键（可留空）", "");
+                    f.note = "新列允许空值。外键将限制写入和删除，留空不创建外键。".into();
+                }
                 f
             }
             Index => {
                 ensure!(self.col < self.grid.columns.len(), "请选择列");
-                field(
-                    "新建非唯一索引",
-                    "索引会占用空间，写入可能变慢。",
-                    &format!("索引名 · {}", self.grid.columns[self.col].name),
+                let mut f = field(
+                    "新建索引",
+                    &format!(
+                        "首列为 {}，可再选一列创建组合索引。索引会占用空间，写入可能变慢。",
+                        self.grid.columns[self.col].name
+                    ),
+                    "索引名",
                     "",
-                )
+                );
+                f.field("第二列（可留空）", "");
+                if db.mode == Mode::Full {
+                    f.field("唯一约束 · 0 关闭 / 1 启用", "0");
+                    f.note.push_str("唯一约束会阻止重复值。");
+                }
+                f
             }
             Discard => simple("放弃全部修改？", "清空暂存和撤销记录，原库保持不变。"),
             Review => {
@@ -916,13 +980,13 @@ impl Session {
             {
                 self.error = format!("第 {row} 行，第 {col} 列 · {}", self.error);
             }
-            if f.action != RestoreConfirm && (f.action != Confirm || self.pending() > 0) {
+            if f.action != Confirm || self.pending() > 0 {
                 self.form = Some(f)
             }
         }
     }
     fn accept(&mut self, f: &Form) -> Result<()> {
-        if matches!(f.action, Confirm | RestoreConfirm)
+        if f.action == Confirm
             && let Some(path) = &self.config
         {
             ensure!(
@@ -943,9 +1007,22 @@ impl Session {
                 self.form = Some(next);
                 return Ok(());
             }
-            BlobExport => {
+            CsvImport => {
+                let bytes =
+                    crate::editing::readFile(Path::new(f.value(0).trim().trim_matches('"')))?;
+                let change = crate::csv::import(&self.view.table, &self.grid, &bytes)?;
+                let mut preview = Form::new(CsvPreview, "核对 CSV 数据", &change.title);
+                preview.bytes = Some(std::sync::Arc::new(bytes));
+                self.form = Some(preview);
+                return Ok(());
+            }
+            BlobExport | CsvExport => {
                 let path = backup::newTarget(Path::new(f.value(0).trim().trim_matches('"')))?;
-                let bytes = f.bytes.as_ref().context("请重新选择 BLOB")?;
+                let bytes = if f.action == CsvExport {
+                    std::sync::Arc::new(crate::csv::page(&self.grid)?)
+                } else {
+                    f.bytes.clone().context("请重新选择 BLOB")?
+                };
                 let mut next = Form::new(
                     ExportConfirm,
                     "确认导出文件",
@@ -956,7 +1033,7 @@ impl Session {
                     ),
                 );
                 next.target = Some(path);
-                next.bytes = Some(bytes.clone());
+                next.bytes = Some(bytes);
                 self.form = Some(next);
                 return Ok(());
             }
@@ -965,11 +1042,11 @@ impl Session {
                     f.target.as_deref().context("缺少路径")?,
                     f.bytes.as_ref().context("缺少内容")?,
                 )?;
-                self.message = "BLOB 已导出".into();
+                self.message = "文件已导出".into();
                 return Ok(());
             }
             Create => {
-                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                ensure!(!self.unsaved(), "请先返回原库保存或放弃修改");
                 let path = backup::newTarget(Path::new(f.value(0).trim().trim_matches('"')))?;
                 let mut next = Form::new(
                     CreateConfirm,
@@ -984,7 +1061,7 @@ impl Session {
                 return Ok(());
             }
             CreateConfirm => {
-                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                ensure!(!self.unsaved(), "请先返回原库保存或放弃修改");
                 let path = f.target.as_ref().context("缺少文件路径")?;
                 backup::createEmpty(path)?;
                 return self.open(path).context("文件已创建，但无法打开");
@@ -1026,51 +1103,25 @@ impl Session {
                 };
                 self.form = Some(self.makeForm(a)?);
             }
-            RestorePick => {
-                let index = f
+            BackupList => {
+                let i = f
                     .value(0)
                     .trim()
                     .parse::<usize>()?
                     .checked_sub(1)
                     .context("序号从 1 开始")?;
-                ensure!(
-                    backup::inventory(&db.path)?.slots == f.sources,
-                    "备份列表已变化，请重新打开"
-                );
-                let (path, hash) = f.sources.get(index).cloned().context("备份序号无效")?;
-                let mut next = Form::new(
-                    RestoreCheck,
-                    "1 / 2    核对恢复来源",
-                    &format!(
-                        "将用以下备份替换当前数据库的所有表和数据。\n{}\n\n校验值   {}\n\n请先关闭其他使用此数据库的程序。",
-                        path.display(),
-                        hash
-                    ),
-                );
-                next.restore = Some(backup::Restore { path, hash });
-                self.form = Some(next)
-            }
-            RestoreCheck => {
-                let plan = f.restore.as_ref().context("未选中备份")?;
-                let mut next = Form::new(
-                    RestoreConfirm,
-                    "2 / 2    确认整库恢复",
-                    &format!(
-                        "来源\n{}\n\n覆盖目标\n{}\n\n覆盖前将备份当前库至\n{}\n保留 {} 代。恢复成功后回到只读模式。",
-                        plan.path.display(),
-                        db.path.display(),
-                        backup::destination(&db.path, self.backups, 1).display(),
-                        self.backups
-                    ),
-                );
-                next.restore = Some(plan.clone());
-                self.form = Some(next)
-            }
-            RestoreConfirm => {
-                let path = db.path.clone();
-                db.restore(f.restore.as_ref().context("未选中备份")?, self.backups)?;
-                self.open(&path)?;
-                self.message = "已恢复并校验，当前为只读模式".into()
+                let entry = f.sources.get(i).context("请选择备份")?;
+                backup::checkSelection(&db.path, entry)?;
+                let mut preview = Self {
+                    config: self.config.clone(),
+                    backups: self.backups,
+                    ..Default::default()
+                };
+                preview.open(&entry.0)?;
+                ensure!(preview.backupOnly(), "请选择备份文件");
+                preview.message = "备份只读 · Ctrl+R 返回原库".into();
+                preview.original = Some(Box::new(std::mem::take(self)));
+                *self = preview;
             }
             Switch => db.switch(match f.value(0).trim() {
                 "1" => Mode::Read,
@@ -1151,6 +1202,13 @@ impl Session {
         let t = quote(&self.view.table);
         let mut args = vec![];
         let (sql, title, kind) = match f.action {
+            CsvPreview => {
+                return crate::csv::import(
+                    &self.view.table,
+                    &self.grid,
+                    f.bytes.as_ref().context("缺少 CSV 数据")?,
+                );
+            }
             Fill | Paste => return self.matrixChange(f.value(0), f.action == Fill),
             BlobImport => {
                 let bytes =
@@ -1259,16 +1317,52 @@ impl Session {
                                     .any(|id| f.value(0).eq_ignore_ascii_case(id)),
                             "安全模式禁止遮蔽 SQLite 行号"
                         );
-                        format!(
+                        let mut sql = format!(
                             "ALTER TABLE {t} ADD COLUMN {}",
                             columnDefinition(f.value(0), f.value(1))?
+                        );
+                        if let Some((_, parent)) = f.fields.get(2)
+                            && !parent.is_empty()
+                        {
+                            ensure!(
+                                self.mode() == Mode::Full
+                                    && self
+                                        .objects
+                                        .iter()
+                                        .any(|o| o.kind == "table" && o.name == *parent)
+                                    && self
+                                        .db
+                                        .as_ref()
+                                        .context("请打开数据库")?
+                                        .singlePrimaryKey(parent)?,
+                                "请选择带单列主键的普通表"
+                            );
+                            sql.push_str(&format!(" REFERENCES {}", quote(parent)));
+                        }
+                        sql
+                    }
+                    Index => {
+                        let first = &self.grid.columns[self.col].name;
+                        let mut cols = quote(first);
+                        let second = f.value(1);
+                        if !second.is_empty() {
+                            ensure!(
+                                first != second
+                                    && self.grid.columns.iter().any(|c| c.name == second),
+                                "请选择不同的已有列"
+                            );
+                            cols.push_str(&format!(", {}", quote(second)));
+                        }
+                        let unique = match f.fields.get(2).map(|v| v.1.as_str()) {
+                            None | Some("0") => "",
+                            Some("1") if self.mode() == Mode::Full => "UNIQUE ",
+                            _ => bail!("唯一约束仅完全放行可设置，请填写 0 或 1"),
+                        };
+                        format!(
+                            "CREATE {unique}INDEX {} ON {t} ({cols})",
+                            validName(f.value(0))?
                         )
                     }
-                    Index => format!(
-                        "CREATE INDEX {} ON {t} ({})",
-                        validName(f.value(0))?,
-                        quote(&self.grid.columns[self.col].name)
-                    ),
                     Write => f.value(0).into(),
                     _ => bail!("无效操作"),
                 };

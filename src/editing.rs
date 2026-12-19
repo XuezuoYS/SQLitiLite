@@ -213,7 +213,7 @@ impl Session {
         let data = if fill {
             vec![vec![input.to_owned()]]
         } else {
-            tsv(input)?
+            delimited(input, '\t')?
         };
         let (rows, cols) = if fill {
             (c - a + 1, d - b + 1)
@@ -261,10 +261,10 @@ impl Session {
     }
 }
 
-fn tsv(s: &str) -> Result<Vec<Vec<String>>> {
+pub fn delimited(s: &str, separator: char) -> Result<Vec<Vec<String>>> {
     ensure!(
         !s.is_empty() && s.len() <= MAX_BYTES,
-        "粘贴内容为空或超过 8 MiB"
+        "内容为空或超过 8 MiB"
     );
     let mut rows = vec![];
     let mut row = vec![];
@@ -287,7 +287,7 @@ fn tsv(s: &str) -> Result<Vec<Vec<String>>> {
             }
         } else {
             while let Some(&ch) = chars.peek() {
-                if matches!(ch, '\t' | '\r' | '\n') {
+                if ch == separator || matches!(ch, '\r' | '\n') {
                     break;
                 }
                 value.push(ch);
@@ -295,17 +295,17 @@ fn tsv(s: &str) -> Result<Vec<Vec<String>>> {
             }
         }
         count += 1;
-        ensure!(count <= MAX_CELLS, "一次最多粘贴 4096 个单元格");
+        ensure!(count <= MAX_CELLS, "一次最多读取 4096 个单元格");
         row.push(value);
         match chars.next() {
-            Some('\t') => continue,
+            Some(ch) if ch == separator => continue,
             Some('\r') => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
             }
             Some('\n') | None => {}
-            _ => bail!("引号后应为制表符或换行"),
+            _ => bail!("引号后应为分隔符或换行"),
         }
         rows.push(std::mem::take(&mut row));
         if chars.peek().is_none() {

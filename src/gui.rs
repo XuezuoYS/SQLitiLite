@@ -1,5 +1,5 @@
 use crate::{
-    database::{Mode, PAGE, clean, display},
+    database::{Mode, PAGE, clean, preview},
     session::{Action, Session},
 };
 use Action::*;
@@ -187,7 +187,13 @@ fn openFile(s: &mut Session) {
         return;
     }
     if let Some(path) = rfd::FileDialog::new()
-        .add_filter("SQLite", &["db", "sqlite", "sqlite3", "db3", "bak", "bak1"])
+        .add_filter(
+            "SQLite",
+            &[
+                "db", "sqlite", "sqlite3", "db3", "bak", "bak1", "bak2", "bak3", "bak4", "bak5",
+                "bak6", "bak7", "bak8", "bak9",
+            ],
+        )
         .add_filter("全部文件", &["*"])
         .pick_file()
     {
@@ -229,6 +235,10 @@ impl Workspace {
             }
             return;
         }
+        if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Cut))) {
+            s.ask(CsvExport);
+            return;
+        }
         let pasted = ui.input_mut(|i| {
             let idx = i.events.iter().position(|e| matches!(e, Event::Paste(_)))?;
             if let Event::Paste(text) = i.events.remove(idx) {
@@ -246,6 +256,8 @@ impl Workspace {
             for (k, a) in [
                 (Key::F, Fill),
                 (Key::G, Blob),
+                (Key::W, CsvImport),
+                (Key::X, CsvExport),
                 (Key::T, Script),
                 (Key::P, Plan),
                 (Key::S, Review),
@@ -253,7 +265,7 @@ impl Workspace {
                 (Key::E, Duplicate),
                 (Key::B, Settings),
                 (Key::L, Recent),
-                (Key::R, RestorePick),
+                (Key::R, BackupList),
                 (Key::D, Discard),
             ] {
                 if key(k) {
@@ -415,10 +427,21 @@ impl Workspace {
             C::from_rgb(51, 71, 85),
         );
         for (y, label, a) in [
-            (h - 115., "恢复备份", RestorePick),
+            (
+                h - 115.,
+                if s.hasOriginal() {
+                    "返回原库"
+                } else {
+                    "查看备份"
+                },
+                BackupList,
+            ),
             (h - 78., "备份设置", Settings),
             (h - 41., "快捷键帮助", Help),
         ] {
+            if a == BackupList && s.backupOnly() && !s.hasOriginal() {
+                continue;
+            }
             let res = hit(ui, boxAt(15., y - 15., side - 30., 30.), label);
             text(
                 &p,
@@ -434,7 +457,7 @@ impl Workspace {
                 y,
                 &if a == Settings {
                     format!("{} 代", s.backups)
-                } else if a == RestorePick {
+                } else if a == BackupList {
                     "Ctrl R".into()
                 } else {
                     "F1".into()
@@ -505,7 +528,16 @@ impl Workspace {
         if let Some(db) = &s.db {
             hit(ui, file, "pathTip").on_hover_text(db.path.display().to_string());
         }
-        let m = boxAt(end - 250., 14., 119., 34.);
+        let m = boxAt(
+            if s.backupOnly() && !s.hasOriginal() {
+                end - 119.
+            } else {
+                end - 250.
+            },
+            14.,
+            119.,
+            34.,
+        );
         fill(
             &p,
             m,
@@ -517,20 +549,29 @@ impl Workspace {
             },
         );
         p.circle_filled(pos2(m.left() + 13., 31.), 3.5, c);
-        centered(&p, m, mode.label(), 14., c);
-        let x0 = m.right() - 16.;
-        line(&p, x0 - 4., 30., x0, 34., c);
-        line(&p, x0, 34., x0 + 4., 30., c);
-        if hit(ui, m, "mode").clicked() {
-            s.ask(Switch)
-        }
-        if button(
-            ui,
-            boxAt(end - 119., 14., 119., 34.),
-            &format!("保存修改  {}", s.pending()),
-            s.pending() > 0,
-        ) {
-            s.ask(Review)
+        if s.backupOnly() {
+            centered(&p, m, "备份只读", 14., ACCENT);
+            if s.hasOriginal() && button(ui, boxAt(end - 119., 14., 119., 34.), "返回原库", true)
+            {
+                s.ask(BackupList);
+                return;
+            }
+        } else {
+            centered(&p, m, mode.label(), 14., c);
+            let x0 = m.right() - 16.;
+            line(&p, x0 - 4., 30., x0, 34., c);
+            line(&p, x0, 34., x0 + 4., 30., c);
+            if hit(ui, m, "mode").clicked() {
+                s.ask(Switch)
+            }
+            if button(
+                ui,
+                boxAt(end - 119., 14., 119., 34.),
+                &format!("保存修改  {}", s.pending()),
+                s.pending() > 0,
+            ) {
+                s.ask(Review)
+            }
         }
         line(&p, x, 62., w, 62., LINE);
         let title = if !s.view.query.is_empty() {
@@ -557,6 +598,9 @@ impl Workspace {
         .into_iter()
         .enumerate()
         {
+            if s.backupOnly() && a != Query {
+                continue;
+            }
             if button(
                 ui,
                 boxAt(end - 301. + i as f32 * 76., 79., 72., 32.),
@@ -613,11 +657,13 @@ impl Workspace {
                         ("粘贴数据    Ctrl+V", Paste),
                         ("填充选区    Ctrl+F", Fill),
                         ("BLOB 文件    Ctrl+G", Blob),
+                        ("导入 CSV    Ctrl+W", CsvImport),
+                        ("导出本页    Ctrl+X", CsvExport),
                         ("执行计划    Ctrl+P", Plan),
                         ("写入脚本    Ctrl+T", Script),
                     ] {
                         if (action == Script && mode != Mode::Full)
-                            || (matches!(action, Paste | Fill) && mode == Mode::Read)
+                            || (matches!(action, Paste | Fill | CsvImport) && mode == Mode::Read)
                         {
                             continue;
                         }
@@ -638,6 +684,9 @@ impl Workspace {
                 21.,
                 INK,
             );
+            if s.backupOnly() {
+                return;
+            }
             let (label, action) = if mode == Mode::Read {
                 ("切换编辑模式    F2", Switch)
             } else {
@@ -654,6 +703,9 @@ impl Workspace {
             return;
         }
         for (i, t) in ["撤销", "重做", "放弃"].iter().enumerate() {
+            if s.backupOnly() {
+                break;
+            }
             let r = boxAt(end - 156. + i as f32 * 52., 122., 52., 36.);
             let res = hit(ui, r, t);
             centered(&p, r, t, 14., if res.hovered() { ACCENT } else { MUTED });
@@ -686,6 +738,16 @@ impl Workspace {
         if hit(ui, filter, "filter").clicked() {
             s.ask(Filter)
         }
+        if s.backupOnly()
+            && button(
+                ui,
+                boxAt(end - 114., 175., 114., 34.),
+                "导出本页 CSV",
+                false,
+            )
+        {
+            s.ask(CsvExport);
+        }
         if canCopy && button(ui, boxAt(end - 310., 175., 73., 34.), "复制行", false) {
             s.ask(Duplicate)
         }
@@ -704,9 +766,21 @@ impl Workspace {
         .into_iter()
         .enumerate()
         {
+            if s.backupOnly() && a != Inspect {
+                continue;
+            }
             if button(
                 ui,
-                boxAt(end - 231. + i as f32 * 79., 175., 73., 34.),
+                boxAt(
+                    if s.backupOnly() {
+                        end - 195.
+                    } else {
+                        end - 231. + i as f32 * 79.
+                    },
+                    175.,
+                    73.,
+                    34.,
+                ),
                 t,
                 false,
             ) {
@@ -735,7 +809,7 @@ impl Workspace {
                     .rows
                     .iter()
                     .take(30)
-                    .map(|r| unicode_width::UnicodeWidthStr::width(display(&r[i]).as_str()))
+                    .map(|r| unicode_width::UnicodeWidthStr::width(preview(&r[i]).as_ref()))
                     .max()
                     .unwrap_or(0)
                     .max(unicode_width::UnicodeWidthStr::width(c.name.as_str()) + 3);
@@ -798,7 +872,7 @@ impl Workspace {
                                 ui.scroll_to_rect(r.expand2(vec2(0., 44.)), None)
                             }
                         }
-                        let value = display(v);
+                        let value = preview(v);
                         clip(
                             &p,
                             r.shrink2(vec2(11., 0.)),
@@ -956,6 +1030,9 @@ fn dialog(ctx: &Context, s: &mut Session) {
             | BlobImport
             | BlobExport
             | ExportConfirm
+            | CsvImport
+            | CsvExport
+            | CsvPreview
             | Fill
             | Settings
             | Filter
@@ -968,9 +1045,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
             | Review
             | Confirm
             | Structure
-            | RestorePick
-            | RestoreCheck
-            | RestoreConfirm
+            | BackupList
     );
     let keyboardSubmit = !f.initial
         && ctx.input(|i| {
@@ -996,7 +1071,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
             ui.label(RichText::new(&f.title).size(21.).strong());
             ui.add_space(12.);
             ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.55)
+                .max_height((ctx.content_rect().height()-200.).clamp(165.,570.))
                 .show(ui, |ui| {
                     if matches!(f.action, Structure | Blob) {
                         Frame::new()
@@ -1161,6 +1236,20 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                 ui.add_space(4.);
                             }
                         } else {
+                            if matches!(f.action,Index | Column) && i>0{
+                                let options:Vec<&str>=match (f.action,i){
+                                    (Index,1)=>s.grid.columns.iter().enumerate().filter(|(idx,_)|*idx!=s.col).map(|(_,c)|c.name.as_str()).collect(),
+                                    (Index,_)=>vec!["0","1"],
+                                    (Column,1)=>vec!["INTEGER","REAL","TEXT","BLOB","NUMERIC"],
+                                    _=>s.objects.iter().filter(|o|o.kind=="table").map(|o|o.name.as_str()).collect(),
+                                };
+                                ComboBox::from_id_salt(("schema",i)).width(442.).selected_text(if v.is_empty(){"无"}else{v.as_str()}).show_ui(ui,|ui|{
+                                    if (f.action==Index && i==1)||(f.action==Column && i==2){ui.selectable_value(v,String::new(),"无");}
+                                    for option in options{ui.selectable_value(v,option.to_owned(),option);}
+                                });
+                                ui.add_space(8.);
+                                continue;
+                            }
                             let multiline = matches!(f.action, Paste | Edit) || v.contains('\n');
                             let mut layouter = sqlLayout;
                             let widget = if sql {
@@ -1202,11 +1291,32 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                         .state
                                         .cursor
                                         .set_char_range(Some(text::CCursorRange::one(cursor)));
-                                    output.state.store(ui.ctx(), res.id);
+                                    output.state.clone().store(ui.ctx(), res.id);
                                 }
                             }
                             if f.initial && i == 0 {
                                 res.request_focus()
+                            }
+                            if sql && let Some(range)=output.cursor_range && range.is_empty(){
+                                let mut cursor=range.primary;
+                                let pos=v.char_indices().nth(cursor.index.into()).map_or(v.len(),|(i,_)|i);
+                                let (len,items)=crate::sql::suggestions(&v[..pos],&s.objects,&s.grid.columns);
+                                if !items.is_empty(){
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.label(RichText::new("F3 补全").color(MUTED));
+                                        for (idx,item) in items.iter().enumerate(){
+                                            if ui.button(RichText::new(item).color(ACCENT)).clicked() || (idx==0 && ui.input(|i|i.key_pressed(Key::F3))){
+                                                cursor.index=v[..pos-len].chars().count().into();
+                                                cursor.index+=item.chars().count();
+                                                v.replace_range(pos-len..pos,item);
+                                                output.state.cursor.set_char_range(Some(text::CCursorRange::one(cursor)));
+                                                output.state.clone().store(ui.ctx(),res.id);
+                                                res.request_focus();
+                                                break;
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             if sql || f.action == Insert {
                                 border(
@@ -1230,11 +1340,11 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             {
                                 *v = path.display().to_string();
                             }
-                            if matches!(f.action, BlobImport | BlobExport)
+                            if matches!(f.action, BlobImport | BlobExport | CsvImport | CsvExport)
                                 && ui.button("选择文件…").clicked()
                             {
                                 let dialog = rfd::FileDialog::new();
-                                let path = if f.action == BlobImport {
+                                let path = if matches!(f.action,BlobImport|CsvImport) {
                                     dialog.pick_file()
                                 } else {
                                     dialog.save_file()
@@ -1261,7 +1371,6 @@ fn dialog(ctx: &Context, s: &mut Session) {
                     Quit | Discard
                         | Delete
                         | Confirm
-                        | RestoreConfirm
                         | DropTable
                         | DropColumn
                         | DropIndex
@@ -1315,7 +1424,7 @@ impl Workspace {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.s.quit && self.s.pending() > 0 {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.s.quit && self.s.unsaved() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.s.requestQuit()
         }
@@ -1344,7 +1453,7 @@ impl Workspace {
             note
         } else if s.anchor.is_some() {
             selection = format!(
-                "已选 {}    ·    Ctrl+C 复制    Ctrl+F 填充    Esc 取消",
+                "已选 {}    ·    Ctrl+C 复制    Esc 取消",
                 s.selectionLabel()
             );
             &selection
@@ -1530,5 +1639,14 @@ mod tests {
         key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
         assert_eq!(read(), "abcx", "{}", app.s.error);
         assert!(dir.path().join("grid.db.bak1").is_file());
+        key(&ctx, &mut app, Key::R, Modifiers::COMMAND);
+        assert_eq!(app.s.form.as_ref().unwrap().action, BackupList);
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.s.backupOnly(), "{}", app.s.error);
+        key(&ctx, &mut app, Key::F2, Modifiers::NONE);
+        assert!(app.s.form.is_none());
+        click(&ctx, &mut app, pos2(1080., 31.));
+        assert!(!app.s.backupOnly());
+        assert_eq!(read(), "abcx");
     }
 }

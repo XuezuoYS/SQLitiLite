@@ -388,14 +388,14 @@ fn settingsNeverWriteDatabaseFiles() {
     s.submit();
     s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
     set(&mut s, 1);
-    s.ask(RestorePick);
-    for _ in 0..3 {
-        s.submit();
-        ok(&s);
-    }
+    s.ask(BackupList);
+    s.submit();
+    ok(&s);
+    assert_eq!(display(&s.grid.rows[0][1]), "old");
+    s.ask(BackupList);
     assert_eq!(s.backups, 1);
     assert_eq!(crate::settings::load(&config).unwrap(), 1);
-    assert_eq!(read(&dir, "test.db"), "old");
+    assert_eq!(read(&dir, "test.db"), "first");
 }
 #[test]
 fn invalidGlobalSettings() {
@@ -932,54 +932,69 @@ fn fullModeProtectsTransaction() {
     assert_eq!(s.mode(), Mode::Read)
 }
 #[test]
-fn recoverOldestGeneration() {
+fn browseBackupPreservesOriginal() {
     let (d, mut s) = fixture();
     safe(&mut s);
-    for name in ["A", "B", "C"] {
-        edit(&mut s, name);
+    for v in ["A", "B", "C"] {
+        edit(&mut s, v);
         check(&mut s);
         s.submit();
         ok(&s);
     }
-    s.ask(RestorePick);
-    assert!(s.form.is_none());
-    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
-    s.ask(RestorePick);
-    ok(&s);
+    edit(&mut s, "D");
+    s.ask(BackupList);
     s.form.as_mut().unwrap().fields[0].1 = "3".into();
     s.submit();
     ok(&s);
-    s.submit();
+    assert!(s.backupOnly() && s.hasOriginal() && s.unsaved());
+    assert_eq!(display(&s.grid.rows[0][1]), "old");
+    s.requestQuit();
+    assert_eq!(s.form.as_ref().unwrap().action, Quit);
+    s.cancel();
+    assert!(s.open(&d.path().join("test.db")).is_err());
+    s.ask(BackupList);
     ok(&s);
+    assert_eq!(s.mode(), Mode::Safe);
+    assert_eq!(s.pending(), 1);
+    assert_eq!(display(&s.grid.rows[0][1]), "D");
     assert_eq!(read(&d, "test.db"), "C");
+    assert_eq!(read(&d, "test.db.bak1"), "B");
     assert_eq!(read(&d, "test.db.bak3"), "old");
-    s.submit();
-    ok(&s);
-    assert_eq!(s.mode(), Mode::Read);
-    assert_eq!(read(&d, "test.db"), "old");
-    assert_eq!(read(&d, "test.db.bak1"), "C");
-    assert_eq!(display(&s.grid.rows[0][1]), "old")
 }
 #[test]
-fn refuseChangedRestoreSource() {
+fn backupIsAlwaysReadOnly() {
+    let (d, mut s) = fixture();
+    for name in ["a.sqlite.bak", "b.db.bak2", "c.BAK123"] {
+        let path = d.path().join(name);
+        std::fs::copy(d.path().join("test.db"), &path).unwrap();
+        s.open(&path).unwrap();
+        for mode in [Mode::Full, Mode::Safe] {
+            assert!(s.db.as_mut().unwrap().switch(mode).is_err());
+        }
+        for a in [Switch, Write, Review, Insert, Fill, BackupList, Edit, Table] {
+            s.ask(a);
+            assert!(s.form.is_none());
+        }
+        s.ask(Query);
+        s.submit();
+        ok(&s);
+        assert_eq!(s.grid.rows.len(), 2);
+    }
+}
+#[test]
+fn changedBackupCannotReplaceSession() {
     let (d, mut s) = fixture();
     safe(&mut s);
     edit(&mut s, "A");
     check(&mut s);
     s.submit();
     ok(&s);
-    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
-    s.ask(RestorePick);
-    s.submit();
-    s.submit();
-    s.cancel();
-    assert_eq!(read(&d, "test.db"), "A");
-    s.ask(RestorePick);
-    s.submit();
-    s.submit();
+    s.ask(BackupList);
+    ok(&s);
     std::fs::write(d.path().join("test.db.bak1"), b"bad").unwrap();
     s.submit();
     assert!(!s.error.is_empty());
+    assert!(!s.backupOnly());
     assert_eq!(read(&d, "test.db"), "A");
 }
 #[test]
@@ -1043,32 +1058,17 @@ fn cancelQueryPreservesStagedRow() {
     assert_eq!(display(&s.grid.rows[0][0]), "pending");
 }
 #[test]
-fn restoreRejectsWalAndConflicts() {
+fn unmanagedBackupsAreOnlyBrowsed() {
     let (d, mut s) = fixture();
-    safe(&mut s);
-    edit(&mut s, "A");
-    check(&mut s);
+    std::fs::copy(d.path().join("test.db"), d.path().join("test.db.bak")).unwrap();
+    s.ask(BackupList);
     s.submit();
     ok(&s);
-    let path = d.path().join("test.db");
-    drop(s.db.take());
-    let w = Connection::open(&path).unwrap();
-    w.execute_batch("PRAGMA journal_mode=WAL").unwrap();
-    s.open(&path).unwrap();
-    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
-    s.ask(RestorePick);
-    s.submit();
-    s.submit();
-    s.submit();
-    assert!(s.error.contains("WAL"), "{}", s.error);
-    assert_eq!(read(&d, "test.db"), "A");
-    s.ask(RestorePick);
-    s.submit();
-    s.submit();
-    w.execute_batch("UPDATE items SET v='new'").unwrap();
-    s.submit();
-    assert!(s.error.contains("提交修改"));
-    assert_eq!(read(&d, "test.db"), "new");
+    assert!(s.backupOnly());
+    s.ask(BackupList);
+    ok(&s);
+    assert!(!s.backupOnly());
+    assert!(!d.path().join("test.db.sbl-backups").exists());
 }
 #[test]
 fn bigQueueErrorsRollBackAllWrites() {
@@ -1313,4 +1313,133 @@ fn tableDesigner() {
         .unwrap(),
         "id INTEGER,title TEXT,year INTEGER"
     );
+}
+
+#[test]
+fn csvPreviewAndAtomicInsert() {
+    let (d, mut s) = fixture();
+    let input = d.path().join("rows.csv");
+    std::fs::write(
+        &input,
+        "\u{feff}id,v\r\n3,\"a,\"\"b\"\"\nnext\"\r\n4,text:001\r\n",
+    )
+    .unwrap();
+    s.ask(CsvImport);
+    assert!(s.form.is_none());
+    safe(&mut s);
+    s.ask(CsvImport);
+    s.form.as_mut().unwrap().fields[0].1 = input.display().to_string();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.pending(), 0);
+    assert_eq!(s.form.as_ref().unwrap().action, CsvPreview);
+    std::fs::write(&input, "id,v\n5,c\n1,fail").unwrap();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.pending(), 1);
+    assert_eq!(display(&s.grid.rows[2][1]), "a,\"b\"\nnext");
+    assert_eq!(display(&s.grid.rows[3][1]), "001");
+    s.ask(CsvImport);
+    s.form.as_mut().unwrap().fields[0].1 = input.display().to_string();
+    s.submit();
+    s.submit();
+    assert!(!s.error.is_empty());
+    s.cancel();
+    assert_eq!(s.pending(), 1);
+    let output = d.path().join("out.csv");
+    s.ask(CsvExport);
+    s.form.as_mut().unwrap().fields[0].1 = output.display().to_string();
+    s.submit();
+    ok(&s);
+    assert!(!output.exists());
+    s.submit();
+    ok(&s);
+    let data = std::fs::read(output).unwrap();
+    assert_eq!(
+        crate::csv::import("items", &s.grid, &data)
+            .unwrap()
+            .parts
+            .len(),
+        4
+    );
+    assert!(crate::csv::import("items", &s.grid, b"v,v\n1,2").is_err());
+    assert!(crate::csv::import("items", &s.grid, b"bad\n1").is_err());
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(s.grid.rows.len(), 4);
+}
+
+#[test]
+fn sortedIntegerKeyPages() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, key) in [
+        "INTEGER PRIMARY KEY",
+        "INTEGER PRIMARY KEY DESC",
+        "INT PRIMARY KEY",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = dir.path().join(format!("sort{i}.db"));
+        Connection::open(&p).unwrap().execute_batch(&format!("CREATE TABLE t(id {key});WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<120) INSERT INTO t SELECT 121-x FROM n")).unwrap();
+        let mut s = Session::new(Some(p));
+        for desc in [false, true] {
+            s.sort(0).unwrap();
+            assert_eq!(s.grid.rowidOrder, i == 0);
+            let first = s.grid.rows.clone();
+            s.page(true).unwrap();
+            assert_eq!(display(&s.grid.rows[0][0]), if desc { "70" } else { "51" });
+            s.page(true).unwrap();
+            assert_eq!(s.grid.rows.len(), 20);
+            s.page(false).unwrap();
+            s.page(false).unwrap();
+            assert_eq!(first, s.grid.rows);
+        }
+    }
+}
+
+#[test]
+fn structureForms() {
+    let (_d, mut s) = fixture();
+    safe(&mut s);
+    s.ask(Column);
+    assert_eq!(s.form.as_ref().unwrap().fields.len(), 2);
+    s.cancel();
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.ask(Column);
+    let f = s.form.as_mut().unwrap();
+    f.fields[0].1 = "parent".into();
+    f.fields[1].1 = "INTEGER".into();
+    f.fields[2].1 = "items".into();
+    s.submit();
+    ok(&s);
+    s.col = 1;
+    s.ask(Index);
+    let f = s.form.as_mut().unwrap();
+    f.fields[0].1 = "idx_v".into();
+    f.fields[1].1 = "parent".into();
+    f.fields[2].1 = "1".into();
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    s.ask(Structure);
+    ok(&s);
+    let note = &s.form.as_ref().unwrap().note;
+    assert!(
+        note.contains("parent → items.主键") && note.contains("idx_v  UNIQUE"),
+        "{note}"
+    );
+}
+
+#[test]
+fn completeSql() {
+    let (_d, s) = fixture();
+    let suggest = |text| crate::sql::suggestions(text, &s.objects, &s.grid.columns).1;
+    assert!(suggest("SELECT * FROM it").contains(&"\"items\"".into()));
+    assert!(suggest("SELECT v").contains(&"\"v\"".into()));
+    assert!(suggest("sel").contains(&"SELECT".into()));
+    assert!(suggest("-- sel").is_empty() && suggest("SELECT 'it").is_empty());
 }

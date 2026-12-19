@@ -87,11 +87,13 @@ impl Session {
         match f.action {
             Query | Filter | Plan => self.background("正在查询", true, Session::submit),
             Confirm => self.background("正在校验备份并写入", false, Session::submit),
-            RestoreConfirm => self.background("正在备份当前库并恢复", false, Session::submit),
-            Edit | Insert | Delete | Write | Script | Fill | Paste | BlobImport | Column
-            | Table | Index | RenameColumn | RenameTable | DropColumn | DropTable | DropIndex => {
-                self.background("正在暂存修改", false, Session::submit)
+            CsvImport | CsvExport | ExportConfirm => {
+                self.background("正在处理文件", false, Session::submit)
             }
+            BackupList => self.background("正在核验并打开只读备份", false, Session::submit),
+            Edit | Insert | Delete | Write | Script | Fill | Paste | BlobImport | CsvPreview
+            | Column | Table | Index | RenameColumn | RenameTable | DropColumn | DropTable
+            | DropIndex => self.background("正在暂存修改", false, Session::submit),
             _ => self.submit(),
         }
     }

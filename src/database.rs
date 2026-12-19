@@ -41,6 +41,15 @@ pub fn display(v: &Value) -> String {
         Value::Real(x) => x.to_string(),
     }
 }
+// Grid widths and tooltips only need a prefix. Full values stay available for F4 and export.
+pub fn preview(v: &Value) -> std::borrow::Cow<'_, str> {
+    match v {
+        Value::Text(t) => {
+            std::borrow::Cow::Borrowed(&t[..t.floor_char_boundary(3200.min(t.len()))])
+        }
+        _ => std::borrow::Cow::Owned(display(v)),
+    }
+}
 pub fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -127,6 +136,7 @@ fn identity(path: &Path) -> std::io::Result<Identity> {
     same_file::Handle::from_path(path)
 }
 pub struct Database {
+    pub backupOnly: bool,
     pub queued: bool,
     pub path: PathBuf,
     source: Connection,
@@ -214,7 +224,7 @@ fn apply(db: &mut Connection, c: &Change, mode: Mode) -> Result<u64> {
     if !c.parts.is_empty() {
         let mut total = 0;
         for (i, part) in c.parts.iter().enumerate() {
-            total += apply(db, part, mode).with_context(|| format!("第 {} 个单元格", i + 1))?;
+            total += apply(db, part, mode).with_context(|| format!("组内第 {} 项修改", i + 1))?;
         }
         return Ok(total);
     }
@@ -256,11 +266,16 @@ fn apply(db: &mut Connection, c: &Change, mode: Mode) -> Result<u64> {
 }
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
+        let namedBackup = backup::isBackup(path);
         let path = path.canonicalize()?;
+        let backupOnly = namedBackup || backup::isBackup(&path);
         ensure!(path.is_file(), "请选择 SQLite 文件");
         let identity = identity(&path)?;
         let source = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         config(&source)?;
+        if backupOnly {
+            source.execute_batch("PRAGMA query_only=ON")?;
+        }
         let version = version(&source)?;
         let bytes: i64 = source.query_row(
             "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size",
@@ -268,6 +283,7 @@ impl Database {
             |r| r.get(0),
         )?;
         let this = Self {
+            backupOnly,
             queued: bytes > BUDGET,
             path,
             source,
@@ -302,7 +318,37 @@ impl Database {
             .query_map([table], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         ensure!(!ddl.is_empty(), "请选择表或视图");
-        Ok(ddl.join(";\n\n"))
+        let mut summary = String::new();
+        for (title, sql) in [
+            (
+                "列与约束",
+                r#"SELECT name || '   ' || type || CASE WHEN pk>0 THEN '  PK' ELSE '' END || CASE WHEN "notnull" THEN '  NOT NULL' ELSE '' END || coalesce('  DEFAULT '||dflt_value,'') FROM pragma_table_xinfo(?) ORDER BY cid"#,
+            ),
+            (
+                "外键",
+                r#"SELECT "from"||' → '||"table"||'.'||coalesce("to",'主键')||'   DELETE '||on_delete||'   UPDATE '||on_update FROM pragma_foreign_key_list(?)"#,
+            ),
+            (
+                "索引",
+                r#"SELECT name||CASE WHEN "unique" THEN '  UNIQUE' ELSE '' END FROM pragma_index_list(?)"#,
+            ),
+        ] {
+            let mut stmt = self.db().prepare(sql)?;
+            let lines = stmt
+                .query_map([table], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !lines.is_empty() {
+                summary.push_str(&format!("{title}\n{}\n\n", lines.join("\n")));
+            }
+        }
+        Ok(format!("{summary}SQL\n{}", ddl.join(";\n\n")))
+    }
+    pub fn singlePrimaryKey(&self, table: &str) -> Result<bool> {
+        Ok(self.db().query_row(
+            "SELECT count(*)=1 FROM pragma_table_info(?) WHERE pk>0",
+            [table],
+            |r| r.get(0),
+        )?)
     }
     pub fn hasIndex(&self, table: &str, name: &str) -> Result<bool> {
         Ok(self.db().query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL AND tbl_name=? AND name=?)",[table,name],|r|r.get(0))?)
@@ -346,6 +392,7 @@ impl Database {
         Ok(())
     }
     fn append(&mut self, mut op: Change) -> Result<()> {
+        ensure!(!self.backupOnly, "备份文件仅可只读浏览");
         ensure!(self.mode != Mode::Read, "只读模式");
         self.unchanged()?;
         if self.queued {
@@ -439,6 +486,10 @@ impl Database {
         Ok(())
     }
     pub fn switch(&mut self, mode: Mode) -> Result<()> {
+        ensure!(
+            !self.backupOnly || mode == Mode::Read,
+            "备份文件仅可只读浏览"
+        );
         ensure!(self.changes.is_empty(), "请先保存或放弃待保存修改");
         self.redo.clear();
         self.mode = mode;
@@ -450,6 +501,7 @@ impl Database {
         self.redo.clear()
     }
     pub fn commit(&mut self, count: usize) -> Result<()> {
+        ensure!(!self.backupOnly, "备份文件禁止写入");
         ensure!(
             !self.changes.is_empty() && self.mode != Mode::Read,
             "当前无法写入"
@@ -502,30 +554,6 @@ impl Database {
             .context("已提交，刷新失败，请重新打开核对")?;
         self.requiresReopen = false;
         Ok(())
-    }
-    pub fn restore(&self, plan: &backup::Restore, count: usize) -> Result<()> {
-        ensure!(
-            self.mode == Mode::Full && self.changes.is_empty(),
-            "恢复需要完全放行且没有暂存修改"
-        );
-        self.unchanged()?;
-        let mut writer = openWriter(&self.path)?;
-        let journal: String = writer.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        ensure!(
-            matches!(journal.as_str(), "delete" | "truncate" | "persist"),
-            "恢复要求回滚日志模式，不自动更改 WAL 设置"
-        );
-        let initial = version(&writer)?;
-        self.unchanged()?;
-        // Keep the exclusive lock across both Backup API calls without an open transaction.
-        writer
-            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
-            .context("无法独占数据库，请关闭其他连接")?;
-        ensure!(
-            initial == version(&writer)? && self.identity == identity(&self.path)?,
-            "恢复前目标发生变化"
-        );
-        backup::restore(&mut writer, &self.path, plan, count)
     }
     pub fn interrupt(&self) -> rusqlite::InterruptHandle {
         self.db().get_interrupt_handle()
@@ -636,7 +664,7 @@ impl Database {
             sql.push_str(
                 &columns
                     .iter()
-                    .map(|c| format!("instr(lower(CAST({} AS TEXT)),lower(?1))>0", quote(&c.name)))
+                    .map(|c| format!("CASE WHEN typeof({0})!='blob' THEN instr(lower(CAST({0} AS TEXT)),lower(?1))>0 ELSE 0 END", quote(&c.name)))
                     .collect::<Vec<_>>()
                     .join(" OR "),
             );
@@ -644,7 +672,23 @@ impl Database {
             sql.push(')');
         }
         // Only an unshadowed rowid has a unique integer order independent of collation.
-        let rowidOrder = ordinary && !wr && !keyNames.is_empty() && v.sort.is_none();
+        // INTEGER PRIMARY KEY DESC and composite keys can have a separate PK index.
+        let byAlias = if let Some((i, _)) = v.sort {
+            ordinary
+                && !wr
+                && columns
+                    .get(i)
+                    .is_some_and(|c| c.pk && c.kind.eq_ignore_ascii_case("INTEGER"))
+                && db.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM pragma_index_list(?) WHERE origin='pk')",
+                    [&v.table],
+                    |r| r.get::<_, bool>(0),
+                )?
+        } else {
+            false
+        };
+        let rowidOrder = ordinary && !wr && !keyNames.is_empty() && (v.sort.is_none() || byAlias);
+        let descending = v.sort.is_some_and(|(_, d)| d);
         let mut reverse = false;
         let mut offset = v.page * PAGE;
         if rowidOrder {
@@ -652,14 +696,14 @@ impl Database {
             if let Some((key, next)) = boundary {
                 sql.push_str(if args.is_empty() { " WHERE " } else { " AND " });
                 sql.push_str(&id);
-                sql.push_str(if next { " > ?" } else { " < ?" });
+                sql.push_str(if next != descending { " > ?" } else { " < ?" });
                 args.push(Value::Integer(key));
                 reverse = !next;
                 offset = 0;
             }
             sql.push_str(&format!(
                 " ORDER BY {id} {}",
-                if reverse { "DESC" } else { "ASC" }
+                if reverse != descending { "DESC" } else { "ASC" }
             ));
         } else if let Some((i, desc)) = v.sort
             && let Some(c) = columns.get(i)
@@ -744,7 +788,7 @@ fn fetch(
             grid.more = true;
             break;
         }
-        let mut values = vec![];
+        let mut values = Vec::with_capacity(grid.keyNames.len() + grid.columns.len());
         for i in 0..grid.keyNames.len() + grid.columns.len() {
             let value = match r.get_ref(i)? {
                 ValueRef::Blob(b) if b.len() > 65536 && i >= grid.keyNames.len() => {
@@ -765,9 +809,10 @@ fn fetch(
             }
             values.push(value)
         }
-        let row = values.split_off(grid.keyNames.len());
-        grid.keys.push(values);
-        grid.rows.push(row);
+        // Keep wide row allocations in the grid, never in the single-key vector.
+        let keys = values.drain(..grid.keyNames.len()).collect();
+        grid.keys.push(keys);
+        grid.rows.push(values);
     }
     Ok(grid)
 }

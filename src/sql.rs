@@ -191,3 +191,74 @@ pub fn script(db: &Connection, input: &str, execute: bool) -> Result<()> {
     ensure!(count > 0, "脚本为空");
     Ok(())
 }
+
+pub fn suggestions(
+    before: &str,
+    objects: &[crate::database::Object],
+    columns: &[crate::database::Column],
+) -> (usize, Vec<String>) {
+    if before.is_empty() || before.len() > 256 * 1024 {
+        return (0, vec![]);
+    }
+    let prefix = before
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    if prefix.is_empty()
+        || tokens(before).last().is_some_and(|(_, t)| {
+            matches!(t, Tone::String | Tone::Comment | Tone::Name | Tone::Number)
+        })
+    {
+        return (0, vec![]);
+    }
+    let mut list = vec![];
+    let matches = |name: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    };
+    for name in columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .chain(objects.iter().map(|o| o.name.as_str()))
+        .filter(|n| matches(n))
+        .take(3)
+    {
+        list.push(crate::database::quote(name));
+    }
+    for keyword in [
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "ORDER BY",
+        "GROUP BY",
+        "LIMIT",
+        "OFFSET",
+        "INSERT INTO",
+        "UPDATE",
+        "DELETE FROM",
+        "JOIN",
+        "LEFT JOIN",
+        "DISTINCT",
+        "VALUES",
+        "CREATE TABLE",
+        "CREATE INDEX",
+        "ALTER TABLE",
+        "COUNT",
+        "HAVING",
+        "RETURNING",
+        "WITH",
+        "UNION ALL",
+        "BETWEEN",
+        "LIKE",
+        "IS NULL",
+        "AND",
+        "SET",
+        "DESC",
+        "ASC",
+    ] {
+        if list.len() < 3 && matches(keyword) && keyword != prefix {
+            list.push(keyword.into());
+        }
+    }
+    (prefix.len(), list)
+}

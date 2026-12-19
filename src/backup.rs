@@ -57,9 +57,7 @@ pub fn newTarget(path: &Path) -> Result<PathBuf> {
         !["-wal", "-journal", "-shm", ".sbl-pending", ".sbl-backups"]
             .iter()
             .any(|s| lower.ends_with(s))
-            && !lower
-                .rsplit_once(".bak")
-                .is_some_and(|(_, tail)| tail.bytes().all(|n| n.is_ascii_digit())),
+            && !isBackup(path),
         "请避开 SQLite 日志和备份文件名"
     );
     ensure!(
@@ -273,43 +271,43 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone)]
-pub struct Restore {
-    pub path: PathBuf,
-    pub hash: String,
+pub fn isBackup(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .rsplit_once(".bak")
+            .is_some_and(|(_, tail)| tail.bytes().all(|n| n.is_ascii_digit()))
+    })
+}
+
+// A missing manifest never grants ownership for rotation. These files are for browsing only.
+pub fn browse(path: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut slots = inventory(path)?.slots;
+    if slots.is_empty() {
+        for i in 0..=9 {
+            let p = destination(path, if i == 0 { 1 } else { 9 }, i);
+            if !vacant(&p)? && fs::symlink_metadata(&p)?.is_file() {
+                slots.push((p, String::new()));
+            }
+        }
+    }
+    Ok(slots)
+}
+
+pub fn checkSelection(path: &Path, entry: &(PathBuf, String)) -> Result<()> {
+    ensure!(browse(path)?.contains(entry), "备份列表已变化，请重新选择");
+    ensure!(fs::symlink_metadata(&entry.0)?.is_file(), "备份路径异常");
+    if !entry.1.is_empty() {
+        ensure!(
+            digest(&entry.0)? == entry.1,
+            "备份校验不符，请保留文件并检查"
+        );
+    }
+    Ok(())
 }
 
 pub fn verify(db: &Connection) -> Result<()> {
     let result: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     ensure!(result == "ok", "数据库校验失败 {result}");
-    Ok(())
-}
-
-/// Copy before rotation so even the oldest generation survives a failed restore.
-pub fn restore(writer: &mut Connection, target: &Path, plan: &Restore, count: usize) -> Result<()> {
-    ensure!(
-        inventory(target)?
-            .slots
-            .contains(&(plan.path.clone(), plan.hash.clone())),
-        "备份记录已变化，请重新选择"
-    );
-    let mut tmp = tempfile::Builder::new()
-        .prefix("sbl-restore-")
-        .tempfile_in(target.parent().context("目录无效")?)?;
-    std::io::copy(&mut File::open(&plan.path)?, tmp.as_file_mut())?;
-    tmp.as_file().sync_all()?;
-    ensure!(digest(tmp.path())? == plan.hash, "所选备份与记录不符");
-    let src = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    verify(&src)?;
-    let saved = tmp.into_temp_path().keep()?;
-    let result = (|| -> Result<()> {
-        create(writer, target, count).context("无法备份当前库，已中止恢复")?;
-        copyDb(&src, writer)?;
-        verify(writer).context("已写入，恢复后校验未通过")?;
-        Ok(())
-    })();
-    drop(src);
-    result.with_context(|| format!("恢复来源已保留在 {}", saved.display()))?;
-    fs::remove_file(&saved).context("已恢复，临时副本未清理")?;
     Ok(())
 }
