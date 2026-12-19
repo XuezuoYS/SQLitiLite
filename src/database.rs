@@ -55,6 +55,7 @@ pub struct Column {
 }
 #[derive(Default)]
 pub struct Grid {
+    pub rowidOrder: bool,
     pub marks: Vec<(usize, &'static str)>,
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
@@ -442,7 +443,7 @@ impl Database {
     pub fn interrupt(&self) -> rusqlite::InterruptHandle {
         self.db().get_interrupt_handle()
     }
-    pub fn read(&mut self, v: &View) -> Result<Grid> {
+    pub fn read(&mut self, v: &View, boundary: Option<(i64, bool)>) -> Result<Grid> {
         if !v.query.is_empty() {
             let db = self.shadow.as_mut().unwrap_or(&mut self.source);
             return restricted(db, true, false, |db| {
@@ -516,7 +517,7 @@ impl Database {
             quote(&v.table)
         );
         if !v.filter.is_empty() {
-            sql.push_str(" WHERE ");
+            sql.push_str(" WHERE (");
             sql.push_str(
                 &columns
                     .iter()
@@ -525,8 +526,27 @@ impl Database {
                     .join(" OR "),
             );
             args.push(Value::Text(v.filter.clone()));
+            sql.push(')');
         }
-        if let Some((i, desc)) = v.sort
+        // Only an unshadowed rowid has a unique integer order independent of collation.
+        let rowidOrder = ordinary && !wr && !keyNames.is_empty() && v.sort.is_none();
+        let mut reverse = false;
+        let mut offset = v.page * PAGE;
+        if rowidOrder {
+            let id = quote(&keyNames[0]);
+            if let Some((key, next)) = boundary {
+                sql.push_str(if args.is_empty() { " WHERE " } else { " AND " });
+                sql.push_str(&id);
+                sql.push_str(if next { " > ?" } else { " < ?" });
+                args.push(Value::Integer(key));
+                reverse = !next;
+                offset = 0;
+            }
+            sql.push_str(&format!(
+                " ORDER BY {id} {}",
+                if reverse { "DESC" } else { "ASC" }
+            ));
+        } else if let Some((i, desc)) = v.sort
             && let Some(c) = columns.get(i)
         {
             sql.push_str(&format!(
@@ -535,12 +555,13 @@ impl Database {
                 if desc { "DESC" } else { "ASC" }
             ));
         }
-        sql.push_str(&format!(" LIMIT {} OFFSET {}", PAGE + 1, v.page * PAGE));
+        sql.push_str(&format!(" LIMIT {} OFFSET {offset}", PAGE + 1));
         let mut grid = fetch(
             db,
             &sql,
             args,
             Grid {
+                rowidOrder,
                 columns,
                 keyNames,
                 ordinary,
@@ -548,6 +569,11 @@ impl Database {
             },
             0,
         )?;
+        if reverse {
+            grid.rows.reverse();
+            grid.keys.reverse();
+            grid.more = true;
+        }
         if self.queued {
             for c in &self.changes {
                 if let Some(t) = &c.target
@@ -629,4 +655,44 @@ fn fetch(
         grid.rows.push(row);
     }
     Ok(grid)
+}
+
+#[cfg(test)]
+#[test]
+fn deepPageUsesIndex() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("deep.db");
+    Connection::open(&path)?.execute_batch(
+        "CREATE TABLE t(v TEXT);
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<100000)
+         INSERT INTO t SELECT printf('item%d',i) FROM seq;",
+    )?;
+    let mut db = Database::open(&path)?;
+    let view = View {
+        table: "t".into(),
+        page: 1800,
+        ..Default::default()
+    };
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let count = ticks.clone();
+    db.source.progress_handler(
+        100,
+        Some(move || {
+            count.fetch_add(1, Relaxed);
+            false
+        }),
+    )?;
+    let offset = db.read(&view, None)?;
+    let full = ticks.swap(0, Relaxed);
+    let seek = db.read(&view, Some((90_000, true)))?;
+    let indexed = ticks.load(Relaxed);
+    assert_eq!(offset.rows, seek.rows);
+    assert_eq!(offset.keys, seek.keys);
+    eprintln!("SQLite progress callbacks per 100 instructions: OFFSET={full}, rowid={indexed}");
+    assert!(indexed * 10 < full);
+    Ok(())
 }

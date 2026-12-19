@@ -178,6 +178,69 @@ fn globalBackupCount() {
     assert!(!dir.path().join("test.db.bak1").exists());
 }
 #[test]
+fn settingsNeverWriteDatabaseFiles() {
+    let (dir, _) = fixture();
+    let profile = tempfile::tempdir().unwrap();
+    let config = profile.path().join("settings.ini");
+    let path = dir.path().join("test.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA user_version=45; PRAGMA application_id=321;
+         CREATE TABLE settings(backupCount INTEGER); INSERT INTO settings VALUES(8);",
+        )
+        .unwrap();
+    let snapshot = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let set = |s: &mut Session, n: usize| {
+        let before = snapshot();
+        let pending = s.pending();
+        s.ask(Settings);
+        s.form.as_mut().unwrap().fields[0].1 = n.to_string();
+        s.submit();
+        ok(s);
+        assert_eq!(snapshot(), before);
+        assert_eq!(s.pending(), pending);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            format!("backupCount={n}\n")
+        );
+    };
+    let mut s = Session::withConfig(None, Some(config.clone()));
+    set(&mut s, 4);
+    s.open(&path).unwrap();
+    assert_eq!(s.backups, 4);
+    set(&mut s, 2);
+    safe(&mut s);
+    edit(&mut s, "first");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(snapshot().len(), 3);
+    edit(&mut s, "pending");
+    set(&mut s, 6);
+    assert_eq!(display(&s.grid.rows[0][1]), "pending");
+    s.ask(Discard);
+    s.submit();
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    set(&mut s, 1);
+    s.ask(RestorePick);
+    for _ in 0..3 {
+        s.submit();
+        ok(&s);
+    }
+    assert_eq!(s.backups, 1);
+    assert_eq!(crate::settings::load(&config).unwrap(), 1);
+    assert_eq!(read(&dir, "test.db"), "old");
+}
+#[test]
 fn invalidGlobalSettings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.ini");
@@ -220,6 +283,83 @@ fn recallQueryWithoutExecuting() {
     s.open(&dir.path().join("test.db")).unwrap();
     s.ask(Recent);
     assert!(s.form.is_none());
+}
+#[test]
+fn duplicateTypedRow() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("rows.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,a,b,c,d,e,f,g,calc GENERATED ALWAYS AS (a||b));
+        INSERT INTO t VALUES(1, '001', '', NULL, 'NULL', x'0061ff', 1.0, 'hex:xyz');
+        INSERT INTO t(id,a) VALUES(2,zeroblob(70000));",
+    )
+    .unwrap();
+    let mut s = Session::new(Some(path));
+    s.ask(Duplicate);
+    assert!(s.form.is_none());
+    safe(&mut s);
+    s.row = 1;
+    s.ask(Duplicate);
+    assert!(s.error.contains("仅预览"));
+    s.row = 0;
+    s.ask(Duplicate);
+    ok(&s);
+    let fields = &s.form.as_ref().unwrap().fields;
+    assert_eq!(fields.len(), 8);
+    assert!(fields[0].1.is_empty());
+    s.submit();
+    ok(&s);
+    assert_eq!(&s.grid.rows[2][1..], &s.grid.rows[0][1..]);
+    assert_eq!(s.pending(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    s.history(false).unwrap();
+    assert_eq!(s.grid.rows.len(), 2);
+}
+#[test]
+fn seekBothDirections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seek.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE items(rowid TEXT, title TEXT);
+        WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<257)
+        INSERT INTO items(_rowid_,rowid,title) SELECT 7*i-800,
+            CASE WHEN i%4=0 THEN 'yes' ELSE 'no' END,
+            CASE WHEN i%4=2 THEN 'yes' ELSE 'no' END FROM seq;",
+    )
+    .unwrap();
+    let mut s = Session::new(Some(path));
+    s.ask(Filter);
+    s.form.as_mut().unwrap().fields[0].1 = "yes".into();
+    s.submit();
+    ok(&s);
+    assert!(s.grid.rowidOrder);
+    s.col = 1;
+    let mut seen = s.grid.keys.clone();
+    for _ in 0..2 {
+        s.page(true).unwrap();
+        seen.extend(s.grid.keys.clone());
+        assert_eq!(s.col, 1);
+    }
+    assert!(!s.grid.more);
+    let expected: Vec<_> = (1..=128)
+        .map(|i| vec![rusqlite::types::Value::Integer(i * 14 - 800)])
+        .collect();
+    assert_eq!(seen, expected);
+    for i in [1, 0] {
+        s.page(false).unwrap();
+        assert_eq!(s.grid.keys, expected[i * 50..i * 50 + 50]);
+        assert!(s.grid.more);
+    }
+    s.sort(1).unwrap();
+    assert!(!s.grid.rowidOrder);
+    s.page(true).unwrap();
+    assert_eq!(s.view.page, 1);
 }
 #[test]
 fn saveAndRotate() {

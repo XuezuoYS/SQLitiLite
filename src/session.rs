@@ -25,6 +25,7 @@ pub enum Action {
     RestoreCheck,
     RestoreConfirm,
     Insert,
+    Duplicate,
     Delete,
     Table,
     Column,
@@ -77,6 +78,7 @@ impl Form {
         match self.action {
             Review | RestoreCheck | RestorePick | Create => "下一步",
             CreateConfirm => "确认创建",
+            Settings => "保存设置",
             Structure if !self.choices.is_empty() => "下一步",
             RestoreConfirm => "确认恢复",
             RenameTable | RenameColumn | DropColumn | DropTable | DropIndex => "暂存修改",
@@ -138,7 +140,8 @@ fn parse(s: &str) -> Result<Value> {
 }
 fn editText(v: &Value) -> String {
     match v {
-        Value::Text(s) if parse(s).ok().as_ref() != Some(v) => format!("text:{s}"),
+        Value::Text(s) if s.is_empty() || parse(s).ok().as_ref() != Some(v) => format!("text:{s}"),
+        Value::Real(x) => format!("{x:?}"),
         Value::Blob(b) => format!(
             "hex:{}",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
@@ -257,12 +260,15 @@ impl Session {
         self.col = 0;
         self.load(self.view.clone())
     }
-    fn load(&mut self, mut v: View) -> Result<()> {
+    fn load(&mut self, v: View) -> Result<()> {
+        self.loadPage(v, None)
+    }
+    fn loadPage(&mut self, mut v: View, boundary: Option<(i64, bool)>) -> Result<()> {
         let db = self.db.as_mut().context("请先打开文件")?;
-        let mut grid = db.read(&v)?;
+        let mut grid = db.read(&v, boundary)?;
         if grid.rows.is_empty() && v.page > 0 {
             v.page -= 1;
-            grid = db.read(&v)?;
+            grid = db.read(&v, None)?;
         }
         self.view = v;
         self.grid = grid;
@@ -294,7 +300,23 @@ impl Session {
         } else {
             return Ok(());
         }
-        self.load(v)
+        let boundary = if self.grid.rowidOrder {
+            let keys = if next {
+                self.grid.keys.last()
+            } else {
+                self.grid.keys.first()
+            };
+            match keys.and_then(|k| k.first()) {
+                Some(Value::Integer(key)) => Some((*key, next)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let col = self.col;
+        self.loadPage(v, boundary)?;
+        self.col = col.min(self.grid.columns.len().saturating_sub(1));
+        Ok(())
     }
     pub fn sort(&mut self, i: usize) -> Result<()> {
         ensure!(
@@ -366,7 +388,7 @@ impl Session {
             Help => {
                 return Ok(simple(
                     "快捷键",
-                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
+                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
                 ));
             }
             Settings => {
@@ -401,10 +423,13 @@ impl Session {
                 "仅支持普通表"
             );
         }
-        if matches!(a, Edit | Delete | Insert | Write | Column | Table | Index) {
+        if matches!(
+            a,
+            Edit | Delete | Insert | Duplicate | Write | Column | Table | Index
+        ) {
             ensure!(db.mode != Mode::Read, "只读模式，按 F2 切换编辑模式")
         }
-        if matches!(a, Edit | Delete | Insert | Column | Index) {
+        if matches!(a, Edit | Delete | Insert | Duplicate | Column | Index) {
             ensure!(
                 self.grid.ordinary && !self.view.schema && self.view.query.is_empty(),
                 "请先选中普通表的数据页"
@@ -611,6 +636,33 @@ impl Session {
                         &editText(&r[self.col]),
                     )
                 }
+            }
+            Duplicate => {
+                let row = self.grid.rows.get(self.row).context("请先选中要复制的行")?;
+                let mut f = Form::new(
+                    Insert,
+                    "复制为新行",
+                    &format!(
+                        "主键已留空，请检查唯一值。留空使用默认值，text: 表示空字符串。\n{typed}"
+                    ),
+                );
+                for (c, v) in self.grid.columns.iter().zip(row) {
+                    if c.generated {
+                        continue;
+                    }
+                    if c.pk {
+                        f.field(&c.name, "");
+                    } else {
+                        ensure!(
+                            !matches!(v,Value::Text(t) if t.ends_with("· 仅预览]")),
+                            "包含仅预览的大字段，无法复制整行"
+                        );
+                        let value = editText(v);
+                        ensure!(parse(&value)?.eq(v), "字段 {} 无法无损复制", c.name);
+                        f.field(&c.name, &value);
+                    }
+                }
+                f
             }
             Insert => {
                 let mut f = simple(

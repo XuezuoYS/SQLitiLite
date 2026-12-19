@@ -359,6 +359,8 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         "修改仅在内存中，Ctrl+S 核对保存"
     } else if s.db.is_none() {
         "支持相对路径和完整路径，Esc 取消"
+    } else if s.mode() != Mode::Read && s.grid.ordinary {
+        "Ctrl+N 新增行    Ctrl+E 复制行    Del 删除行    Ctrl+S 核对保存"
     } else {
         "Tab 切换区域    PgUp / PgDn 翻页    空格排序"
     };
@@ -411,7 +413,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     }
     if let Some(form) = &s.form {
         let mw = (w - 6).min(78);
-        let mh = (h - 2).min(24);
+        let mh = (h - 2).min(if form.action == Settings { 15 } else { 24 });
         let r = Rect::new((w - mw) / 2, (h - mh) / 2, mw, mh);
         f.render_widget(Clear, r);
         f.render_widget(
@@ -427,6 +429,11 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         let bottom = r.bottom() - 3;
         let field = form.fields.get(form.focus);
         let textH = mh - if field.is_some() { 11 } else { 6 };
+        let preview = if form.action == Insert {
+            textH.saturating_sub(4).min(form.fields.len() as u16)
+        } else {
+            0
+        };
         let mut lines = String::new();
         for (i, item) in form.choices.iter().enumerate() {
             let num = (i + 1).to_string();
@@ -446,9 +453,80 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 .wrap(Wrap { trim: false })
                 .scroll((form.offset as u16, 0))
                 .style(style(LIGHT, BAR)),
-            Rect::new(x, y, width, textH),
+            Rect::new(x, y, width, textH - preview),
         );
-        if let Some((name, value)) = field {
+        if preview > 0 {
+            let start = (form.focus + 1).saturating_sub(preview as usize);
+            let nameWidth = width / 3;
+            for (i, (name, value)) in form
+                .fields
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(preview as usize)
+            {
+                let row = y + textH - preview + (i - start) as u16;
+                let active = i == form.focus;
+                let bg = if active { ACTIVE } else { BAR };
+                paint(f, Rect::new(x, row, width, 1), bg);
+                if active {
+                    label(f, x, row, 1, ">", style(MINT, bg));
+                }
+                label(
+                    f,
+                    x + 2,
+                    row,
+                    nameWidth - 2,
+                    name,
+                    style(if active { MINT } else { DIM }, bg),
+                );
+                let text = if value.is_empty() {
+                    "（默认值）".into()
+                } else {
+                    value.chars().take(width as usize).collect::<String>()
+                };
+                label(
+                    f,
+                    x + nameWidth,
+                    row,
+                    width - nameWidth,
+                    &text,
+                    style(if value.is_empty() { DIM } else { LIGHT }, bg),
+                );
+            }
+        }
+        if form.action == Settings {
+            let value = &form.fields[0].1;
+            label(
+                f,
+                x,
+                bottom - 5,
+                width,
+                "按数字键选择保留代数",
+                style(DIM, BAR),
+            );
+            for i in 1..=9 {
+                let num = i.to_string();
+                let selected = &num == value;
+                let cell = if selected {
+                    format!("[{num}]")
+                } else {
+                    format!(" {num} ")
+                };
+                label(
+                    f,
+                    x + (i - 1) * 5,
+                    bottom - 3,
+                    3,
+                    &cell,
+                    if selected {
+                        style(BG, MINT).bold()
+                    } else {
+                        style(LIGHT, BG)
+                    },
+                );
+            }
+        } else if let Some((name, value)) = field {
             label(
                 f,
                 x,
@@ -493,7 +571,11 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             &[
                 ("Enter", form.accept()),
                 ("Esc", "取消"),
-                ("PgUp/Dn", "滚动"),
+                if form.action == Settings {
+                    ("1-9", "代数")
+                } else {
+                    ("PgUp/Dn", "滚动")
+                },
             ],
         )
     }
@@ -505,6 +587,12 @@ fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
         K::Esc => s.cancel(),
         K::Char('l') if k.modifiers.contains(M::CONTROL) && form.action == Query => s.ask(Recent),
         K::Enter if k.kind == KeyEventKind::Press => s.submitInteractive(),
+        K::Char(ch @ '1'..='9')
+            if form.action == Settings && !k.modifiers.intersects(M::CONTROL | M::ALT) =>
+        {
+            form.fields[0].1 = ch.to_string();
+        }
+        _ if form.action == Settings => {}
         K::PageDown => form.offset = form.offset.saturating_add(3).min(form.note.len()),
         K::PageUp => form.offset = form.offset.saturating_sub(3),
         _ if form.fields.is_empty() => {}
@@ -532,9 +620,7 @@ fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
                     *cursor = 0
                 }
                 K::Char(ch) if !k.modifiers.intersects(M::CONTROL | M::ALT) => {
-                    if (matches!(form.action, Switch | Settings) || !form.choices.is_empty())
-                        && ch.is_ascii_digit()
-                    {
+                    if (form.action == Switch || !form.choices.is_empty()) && ch.is_ascii_digit() {
                         value.clear();
                         *cursor = 0
                     }
@@ -569,6 +655,7 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
             K::Char('b') => s.ask(Settings),
             K::Char('r') => s.ask(RestorePick),
             K::Char('n') => s.ask(Insert),
+            K::Char('e') => s.ask(Duplicate),
             K::Char('z') => s.run(|a| a.history(false)),
             K::Char('y') => s.run(|a| a.history(true)),
             _ => {}

@@ -222,6 +222,7 @@ impl Workspace {
             for (k, a) in [
                 (Key::S, Review),
                 (Key::N, Insert),
+                (Key::E, Duplicate),
                 (Key::B, Settings),
                 (Key::L, Recent),
                 (Key::R, RestorePick),
@@ -598,7 +599,9 @@ impl Workspace {
             }
         }
         line(&p, l, 160., end, 160., LINE);
-        let filter = boxAt(l, 175., (end - l - 259.).min(345.), 34.);
+        let canCopy = mode != Mode::Read && s.grid.ordinary && !s.grid.rows.is_empty();
+        let reserved = if canCopy { 338. } else { 259. };
+        let filter = boxAt(l, 175., (end - l - reserved).min(345.), 34.);
         fill(&p, filter, 6, SURFACE);
         border(&p, filter, 6, LINE);
         p.circle_stroke(pos2(l + 16., 190.), 5., (1.5, MUTED));
@@ -616,6 +619,9 @@ impl Workspace {
         );
         if hit(ui, filter, "filter").clicked() {
             s.ask(Filter)
+        }
+        if canCopy && button(ui, boxAt(end - 310., 175., 73., 34.), "复制行", false) {
+            s.ask(Duplicate)
         }
         for (i, (t, a)) in [
             ("＋ 新增", Insert),
@@ -909,7 +915,42 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             continue;
                         }
                         ui.label(RichText::new(&*k).size(14.));
-                        if f.action == Switch {
+                        if f.action == Settings {
+                            ui.add_space(6.);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.;
+                                for n in 1..=9 {
+                                    let num = n.to_string();
+                                    let (rect, res) =
+                                        ui.allocate_exact_size(vec2(44., 38.), Sense::click());
+                                    if res.clicked()
+                                        || ui.input(|i| {
+                                            i.events
+                                                .iter()
+                                                .any(|e| matches!(e,Event::Text(t) if t==&num))
+                                        })
+                                    {
+                                        *v = num.clone();
+                                    }
+                                    let active = v == &num;
+                                    let p = ui.painter();
+                                    fill(
+                                        p,
+                                        rect,
+                                        6,
+                                        if active {
+                                            ACCENT
+                                        } else if res.hovered() {
+                                            MINT
+                                        } else {
+                                            SURFACE
+                                        },
+                                    );
+                                    centered(p, rect, &num, 16., if active { WHITE } else { INK });
+                                    res.on_hover_cursor(CursorIcon::PointingHand);
+                                }
+                            });
+                        } else if f.action == Switch {
                             for (key, label, hint) in [
                                 ("1", "只读", "浏览、筛选和查询，禁止保存"),
                                 ("2", "安全编辑", "编辑数据，受限地新增表、列和索引"),
@@ -976,22 +1017,29 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             } else {
                                 TextEdit::singleline(v).font(FontId::proportional(16.))
                             };
-                            let res = ui.add(widget.margin(7).desired_width(450.));
-                            if sql {
+                            let res = ui.add(
+                                widget
+                                    .background_color(SURFACE)
+                                    .margin(7)
+                                    .desired_width(450.),
+                            );
+                            if f.initial && i == 0 {
+                                res.request_focus()
+                            }
+                            if sql || f.action == Insert {
                                 border(
                                     ui.painter(),
                                     res.rect,
                                     4,
                                     if res.has_focus() { ACCENT } else { LINE },
                                 );
+                            }
+                            if sql {
                                 ui.label(
                                     RichText::new("Ctrl+Enter 提交    ·    Esc 取消")
                                         .color(MUTED)
                                         .size(13.),
                                 );
-                            }
-                            if f.initial && i == 0 {
-                                res.request_focus()
                             }
                             if f.action == Create
                                 && ui.button("选择保存位置…").clicked()
@@ -1087,7 +1135,7 @@ impl Workspace {
         }
         let s = &mut self.s;
         fill(&p, boxAt(side, h - 32., w - side, 32.), 0, SURFACE);
-        if s.objects.is_empty() {
+        if s.job.is_none() && s.objects.is_empty() {
             self.find.clear();
         }
         line(&p, side, h - 32., w, h - 32., LINE);
