@@ -13,6 +13,14 @@ pub enum Action {
     Query,
     Recent,
     Write,
+    Script,
+    Plan,
+    Fill,
+    Paste,
+    Blob,
+    BlobImport,
+    BlobExport,
+    ExportConfirm,
     Edit,
     Inspect,
     Structure,
@@ -40,6 +48,7 @@ pub enum Action {
 use Action::*;
 #[derive(Clone)]
 pub struct Form {
+    pub bytes: Option<std::sync::Arc<Vec<u8>>>,
     target: Option<PathBuf>,
     pub choices: Vec<String>,
     sources: Vec<(PathBuf, String)>,
@@ -55,6 +64,7 @@ pub struct Form {
 impl Form {
     fn new(action: Action, title: &str, note: &str) -> Self {
         Self {
+            bytes: None,
             target: None,
             choices: Vec::new(),
             sources: Vec::new(),
@@ -74,6 +84,37 @@ impl Form {
     fn value(&self, i: usize) -> &str {
         &self.fields[i].1
     }
+    pub fn sql(&self) -> bool {
+        matches!(self.action, Query | Write | Script | Plan)
+    }
+    pub fn blobPage(&mut self, next: bool, stride: usize) {
+        if let Some(bytes) = &self.bytes {
+            self.offset = if next {
+                (self.offset + 1).min(bytes.len().div_ceil(stride * 8).saturating_sub(1))
+            } else {
+                self.offset.saturating_sub(1)
+            };
+            self.note = crate::editing::dump(bytes, self.offset, stride);
+        }
+    }
+    pub fn designerColumn(&mut self, add: bool) {
+        if self.action != Table {
+            return;
+        }
+        if add && self.fields.len() < 259 {
+            self.focus = self.fields.len();
+            self.field("列名", "");
+            self.field("类型", "TEXT");
+        } else if !add && self.fields.len() > 3 {
+            let idx = if self.focus >= 3 {
+                3 + (self.focus - 3) / 2 * 2
+            } else {
+                self.fields.len() - 2
+            };
+            self.fields.drain(idx..idx + 2);
+            self.focus = self.focus.min(self.fields.len() - 1);
+        }
+    }
     pub fn accept(&self) -> &'static str {
         match self.action {
             Review | RestoreCheck | RestorePick | Create => "下一步",
@@ -87,6 +128,10 @@ impl Form {
             Quit => "放弃并退出",
             Discard => "放弃修改",
             Query => "运行查询",
+            Plan => "查看计划",
+            Script | Paste | Fill | BlobImport => "暂存修改",
+            Blob | BlobExport => "下一步",
+            ExportConfirm => "确认导出",
             Recent => "载入查询",
             Open => "打开文件",
             _ => "确定",
@@ -95,6 +140,8 @@ impl Form {
 }
 #[derive(Default)]
 pub struct Session {
+    pub anchor: Option<(usize, usize)>,
+    pub clipboard: String,
     pub job: Option<crate::worker::Job>,
     pub db: Option<Database>,
     pub objects: Vec<Object>,
@@ -112,7 +159,7 @@ pub struct Session {
     draft: Option<Form>,
     pub revision: u64,
 }
-fn parse(s: &str) -> Result<Value> {
+pub(crate) fn parse(s: &str) -> Result<Value> {
     if s == "NULL" {
         return Ok(Value::Null);
     }
@@ -138,7 +185,7 @@ fn parse(s: &str) -> Result<Value> {
     }
     Ok(Value::Text(s.into()))
 }
-fn editText(v: &Value) -> String {
+pub(crate) fn editText(v: &Value) -> String {
     match v {
         Value::Text(s) if s.is_empty() || parse(s).ok().as_ref() != Some(v) => format!("text:{s}"),
         Value::Real(x) => format!("{x:?}"),
@@ -237,6 +284,7 @@ impl Session {
         self.view = View::default();
         self.form = None;
         self.recent.clear();
+        self.clipboard.clear();
         self.draft = None;
         self.grid = Grid::default();
         self.objects.clear();
@@ -271,6 +319,7 @@ impl Session {
             grid = db.read(&v, None)?;
         }
         self.view = v;
+        self.anchor = None;
         self.grid = grid;
         self.row = 0;
         self.col = 0;
@@ -388,7 +437,7 @@ impl Session {
             Help => {
                 return Ok(simple(
                     "快捷键",
-                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
+                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nCtrl+T  写入脚本     Ctrl+P  执行计划     Ctrl+G  BLOB\nShift+方向键  选区    Ctrl+C / V  复制 / 粘贴    Ctrl+F  填充\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
                 ));
             }
             Settings => {
@@ -425,11 +474,24 @@ impl Session {
         }
         if matches!(
             a,
-            Edit | Delete | Insert | Duplicate | Write | Column | Table | Index
+            Edit | Delete
+                | Insert
+                | Duplicate
+                | Write
+                | Script
+                | Column
+                | Table
+                | Index
+                | Fill
+                | Paste
+                | BlobImport
         ) {
             ensure!(db.mode != Mode::Read, "只读模式，按 F2 切换编辑模式")
         }
-        if matches!(a, Edit | Delete | Insert | Duplicate | Column | Index) {
+        if matches!(
+            a,
+            Edit | Delete | Insert | Duplicate | Column | Index | Fill | Paste | BlobImport
+        ) {
             ensure!(
                 self.grid.ordinary && !self.view.schema && self.view.query.is_empty(),
                 "请先选中普通表的数据页"
@@ -437,6 +499,74 @@ impl Session {
         }
         let typed = "NULL 表示空值。数字自动识别，text: 强制文本，hex: 输入二进制。";
         Ok(match a {
+            Fill => field(
+                "填充所选区域",
+                &format!(
+                    "{}。整组暂存，主键与生成列不可批量修改。\n{typed}",
+                    self.selectionLabel()
+                ),
+                "统一填入",
+                "",
+            ),
+            Paste => field(
+                "粘贴到表格",
+                &format!("从选区左上角开始，按制表符分列、换行分行。\n{typed}"),
+                "粘贴内容",
+                &self.clipboard,
+            ),
+            Blob => {
+                let value = self
+                    .grid
+                    .rows
+                    .get(self.row)
+                    .and_then(|r| r.get(self.col))
+                    .context("请选择单元格")?;
+                let binary = matches!(value, Value::Blob(_)) || crate::editing::largeBlob(value);
+                if !binary {
+                    return self.makeForm(BlobImport);
+                }
+                let bytes = std::sync::Arc::new(self.blobBytes()?);
+                let mut f = field(
+                    "BLOB · 十六进制",
+                    &crate::editing::dump(&bytes, 0, 16),
+                    "操作编号",
+                    "1",
+                );
+                f.bytes = Some(bytes);
+                f.choices.push("导出到新文件".into());
+                if self.mode() != Mode::Read && self.grid.ordinary {
+                    f.choices.push("从文件替换".into());
+                }
+                f
+            }
+            BlobImport => field(
+                "导入 BLOB",
+                "文件内容暂存到当前单元格，最大 8 MiB。保存数据库前不会写入。",
+                "来源文件",
+                "",
+            ),
+            BlobExport => field(
+                "导出 BLOB",
+                "另存为新文件，不覆盖已有文件。",
+                "目标路径",
+                "",
+            ),
+            Script => {
+                ensure!(db.mode == Mode::Full, "仅完全放行模式支持写入脚本");
+                field(
+                    "写入脚本",
+                    "多条写入共用一个事务，一起撤销。禁止手动提交、跨库和返回结果。",
+                    "SQL",
+                    "",
+                )
+            }
+            Plan => {
+                let mut f = self.makeForm(Query)?;
+                f.action = Plan;
+                f.title = "查询执行计划".into();
+                f.note = "输入只读查询，查看 SQLite 的索引与扫描计划。".into();
+                f
+            }
             RestorePick => {
                 ensure!(
                     db.mode == Mode::Full && db.changes.is_empty(),
@@ -580,6 +710,9 @@ impl Session {
             }
             Inspect => {
                 let v = &self.grid.rows.get(self.row).context("请先选中一行")?[self.col];
+                if crate::editing::largeBlob(v) {
+                    return self.makeForm(Blob);
+                }
                 let ty = match v {
                     Value::Null => "NULL",
                     Value::Blob(_) => "BLOB",
@@ -626,8 +759,8 @@ impl Session {
                         "主键受保护或此列由数据库计算"
                     );
                     ensure!(
-                        !matches!(&r[self.col],Value::Text(s) if s.ends_with("· 仅预览]")),
-                        "此字段过大，无法直接编辑"
+                        !crate::editing::largeBlob(&r[self.col]),
+                        "此字段过大，请按 Ctrl+G 查看或替换"
                     );
                     field(
                         "编辑单元格",
@@ -654,7 +787,7 @@ impl Session {
                         f.field(&c.name, "");
                     } else {
                         ensure!(
-                            !matches!(v,Value::Text(t) if t.ends_with("· 仅预览]")),
+                            !crate::editing::largeBlob(v),
                             "包含仅预览的大字段，无法复制整行"
                         );
                         let value = editText(v);
@@ -679,12 +812,12 @@ impl Session {
             Table => {
                 let mut f = field(
                     "新建表",
-                    "请确认不会与原程序未来的表名冲突。\n可选列用逗号分隔，例如 title TEXT, price REAL。",
+                    "请确认不会与原程序未来的表名冲突。\n可用下方设计器追加列，或快速输入 title TEXT, price REAL。",
                     "表名",
                     "",
                 );
                 f.field("整数主键", "id");
-                f.field("其他可空列（可留空）", "");
+                f.field("快速输入可空列（可留空）", "");
                 f
             }
             Column => {
@@ -754,10 +887,13 @@ impl Session {
         })
     }
     fn keyLabel(&self) -> String {
+        self.keyLabelAt(self.row)
+    }
+    pub(crate) fn keyLabelAt(&self, row: usize) -> String {
         self.grid
             .keyNames
             .iter()
-            .zip(&self.grid.keys[self.row])
+            .zip(&self.grid.keys[row])
             .map(|(k, v)| format!("{k} = {}", display(v)))
             .collect::<Vec<_>>()
             .join(", ")
@@ -775,6 +911,11 @@ impl Session {
         self.message.clear();
         if let Err(e) = self.accept(&f) {
             self.error = format!("{e:#}");
+            if f.sql()
+                && let Some((row, col)) = crate::sql::location(&e, f.value(0))
+            {
+                self.error = format!("第 {row} 行，第 {col} 列 · {}", self.error);
+            }
             if f.action != RestoreConfirm && (f.action != Confirm || self.pending() > 0) {
                 self.form = Some(f)
             }
@@ -790,6 +931,43 @@ impl Session {
             );
         }
         match f.action {
+            Blob => {
+                let mut next = match f.value(0) {
+                    "1" => self.makeForm(BlobExport)?,
+                    "2" if f.choices.len() > 1 => self.makeForm(BlobImport)?,
+                    _ => bail!("请选择操作"),
+                };
+                if next.action == BlobExport {
+                    next.bytes = f.bytes.clone();
+                }
+                self.form = Some(next);
+                return Ok(());
+            }
+            BlobExport => {
+                let path = backup::newTarget(Path::new(f.value(0).trim().trim_matches('"')))?;
+                let bytes = f.bytes.as_ref().context("请重新选择 BLOB")?;
+                let mut next = Form::new(
+                    ExportConfirm,
+                    "确认导出文件",
+                    &format!(
+                        "{} B\n{}\n\n仅写入这个新文件，数据库保持不变。",
+                        bytes.len(),
+                        path.display()
+                    ),
+                );
+                next.target = Some(path);
+                next.bytes = Some(bytes.clone());
+                self.form = Some(next);
+                return Ok(());
+            }
+            ExportConfirm => {
+                crate::editing::export(
+                    f.target.as_deref().context("缺少路径")?,
+                    f.bytes.as_ref().context("缺少内容")?,
+                )?;
+                self.message = "BLOB 已导出".into();
+                return Ok(());
+            }
             Create => {
                 ensure!(self.pending() == 0, "请先保存或放弃修改");
                 let path = backup::newTarget(Path::new(f.value(0).trim().trim_matches('"')))?;
@@ -913,13 +1091,15 @@ impl Session {
                 self.form = Some(query);
                 return Ok(());
             }
-            Query | Filter => {
+            Query | Filter | Plan => {
                 let mut v = View {
                     table: self.view.table.clone(),
                     ..Default::default()
                 };
                 if f.action == Filter {
                     v.filter = f.value(0).into()
+                } else if f.action == Plan {
+                    v.query = format!("EXPLAIN QUERY PLAN {}", f.value(0))
                 } else {
                     v.query = f.value(0).into();
                 }
@@ -956,7 +1136,7 @@ impl Session {
                     self.error = format!("已暂存，但刷新失败：{e}");
                     return Ok(());
                 }
-                if matches!(f.action, Edit | Delete) {
+                if matches!(f.action, Edit | Delete | BlobImport | Fill | Paste) {
                     self.row = row.min(self.grid.rows.len().saturating_sub(1));
                     self.col = col.min(self.grid.columns.len().saturating_sub(1))
                 }
@@ -971,7 +1151,25 @@ impl Session {
         let t = quote(&self.view.table);
         let mut args = vec![];
         let (sql, title, kind) = match f.action {
-            Edit | Delete => {
+            Fill | Paste => return self.matrixChange(f.value(0), f.action == Fill),
+            BlobImport => {
+                let bytes =
+                    crate::editing::readFile(Path::new(f.value(0).trim().trim_matches('"')))?;
+                return self
+                    .cellChange(self.row, self.col, Value::Blob(bytes), false)?
+                    .context("内容未改变");
+            }
+            Script => (
+                f.value(0).into(),
+                format!("整组写入脚本\n{}", f.value(0)),
+                Kind::Script,
+            ),
+            Edit => {
+                return self
+                    .cellChange(self.row, self.col, parse(f.value(0))?, false)?
+                    .context("值没有变化");
+            }
+            Delete => {
                 let keys = self
                     .grid
                     .keyNames
@@ -979,34 +1177,12 @@ impl Session {
                     .map(|k| format!("{} IS ?", quote(k)))
                     .collect::<Vec<_>>()
                     .join(" AND ");
-                let (base, title) = if f.action == Edit {
-                    let c = &self.grid.columns[self.col];
-                    ensure!(
-                        !c.generated && (!c.pk || self.mode() == Mode::Full),
-                        "受保护的字段"
-                    );
-                    let old = &self.grid.rows[self.row][self.col];
-                    let v = parse(f.value(0))?;
-                    ensure!(old != &v, "值没有变化");
-                    args.push(v);
-                    (
-                        format!("UPDATE OR ABORT {t} SET {} = ?", quote(&c.name)),
-                        format!(
-                            "修改 {t}.{} · {}  {:?} → {:?}",
-                            c.name,
-                            self.keyLabel(),
-                            old,
-                            args[0]
-                        ),
-                    )
-                } else {
-                    (
-                        format!("DELETE FROM {t}"),
-                        format!("删除 {t} · {}", self.keyLabel()),
-                    )
-                };
                 args.extend(self.grid.keys[self.row].clone());
-                (format!("{base} WHERE {keys}"), title, Kind::Row)
+                (
+                    format!("DELETE FROM {t} WHERE {keys}"),
+                    format!("删除 {t} · {}", self.keyLabel()),
+                    Kind::Row,
+                )
             }
             Insert => {
                 let mut names = vec![];
@@ -1066,6 +1242,9 @@ impl Session {
                                 columns.push(columnDefinition(name, ty)?);
                             }
                         }
+                        for pair in f.fields[3..].as_chunks::<2>().0 {
+                            columns.push(columnDefinition(&pair[0].1, &pair[1].1)?);
+                        }
                         format!(
                             "CREATE TABLE {} ({})",
                             validName(f.value(0))?,
@@ -1107,16 +1286,17 @@ impl Session {
             }
         };
         Ok(Change {
+            parts: vec![],
             sql,
             args,
             title,
             kind,
             affected: None,
-            target: if matches!(f.action, Edit | Delete) {
+            target: if f.action == Delete {
                 Some(RowTarget {
                     table: self.view.table.clone(),
                     keys: self.grid.keys[self.row].clone(),
-                    column: (f.action == Edit).then_some(self.col),
+                    column: None,
                 })
             } else {
                 None

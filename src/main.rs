@@ -1,10 +1,12 @@
 #![allow(non_snake_case)]
 mod backup;
 mod database;
+mod editing;
 mod gui;
 mod safety;
 mod session;
 mod settings;
+mod sql;
 mod tui;
 mod worker;
 use anyhow::{Result, ensure};

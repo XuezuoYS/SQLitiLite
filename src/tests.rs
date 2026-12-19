@@ -854,9 +854,12 @@ fn largeDatabaseQueuesAndCommits() {
 fn terminalLayouts() {
     use ratatui::{Terminal, backend::TestBackend};
     let (_d, mut s) = fixture();
+    safe(&mut s);
+    s.col = 1;
+    s.grid.rows[0][1] = rusqlite::types::Value::Blob(vec![42; 77]);
     for (w, h) in [(59, 8), (60, 16), (80, 24), (125, 36)] {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        for a in [Help, Switch, Query, Settings] {
+        for a in [Help, Switch, Query, Settings, Table, Blob, Paste, Plan] {
             s.ask(a);
             t.draw(|f| crate::tui::draw(f, &s, true, 0)).unwrap();
             s.cancel()
@@ -1109,4 +1112,205 @@ fn commitBeyondPageCache() {
         .unwrap();
     assert_eq!(size, 3145728);
     assert_eq!(read(&d, "test.db.bak1"), "old");
+}
+
+#[test]
+fn scriptRollbackAndTrigger() {
+    let (dir, mut s) = fixture();
+    s.ask(Script);
+    assert!(s.form.is_none());
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    edit(&mut s, "first");
+    for bad in [
+        "COMMIT",
+        "SELECT 1",
+        "ATTACH ':memory:' AS other",
+        "INSERT INTO items VALUES (1,'dup')",
+    ] {
+        s.ask(Script);
+        s.form.as_mut().unwrap().fields[0].1 = format!("UPDATE items SET v='temporary'; {bad};");
+        s.submit();
+        assert!(!s.error.is_empty(), "{bad}");
+        s.cancel();
+        assert_eq!(s.pending(), 1);
+    }
+    s.ask(Script);
+    s.form.as_mut().unwrap().fields[0].1="CREATE TABLE log(v TEXT); CREATE TRIGGER record AFTER UPDATE ON items BEGIN INSERT INTO log VALUES('a;b'); END; UPDATE items SET v=v||'!' WHERE id=1;".into();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.pending(), 2);
+    s.history(false).unwrap();
+    assert_eq!(s.pending(), 1);
+    s.history(true).unwrap();
+    check(&mut s);
+    assert_eq!(read(&dir, "test.db"), "old");
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&dir, "test.db.bak1"), "old");
+    assert_eq!(read(&dir, "test.db"), "first!");
+    let c = Connection::open(dir.path().join("test.db")).unwrap();
+    assert_eq!(
+        c.query_row("SELECT v FROM log", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "a;b"
+    );
+}
+
+#[test]
+fn sqlEditorAndPlan() {
+    let (_d, mut s) = fixture();
+    assert_eq!(crate::sql::indent("  SELECT"), "      ");
+    for a in [Query, Plan] {
+        s.ask(a);
+        s.form.as_mut().unwrap().fields[0].1 = "SELECT '标题',\n   FROM items".into();
+        s.submit();
+        assert!(s.error.contains("第 2 行，第 4 列"), "{}", s.error);
+        s.cancel();
+    }
+    s.ask(Plan);
+    s.form.as_mut().unwrap().fields[0].1 = "SELECT * FROM items".into();
+    s.submit();
+    ok(&s);
+    assert!(!s.grid.rows.is_empty());
+    assert_eq!(s.grid.columns[3].name, "detail");
+}
+
+#[test]
+fn batchRollbackAndCopy() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("matrix.db");
+    Connection::open(&p).unwrap().execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY,v TEXT,n INTEGER CHECK(n>=0),g AS (n+1));INSERT INTO items VALUES(1,'a',1),(2,'b',2)").unwrap();
+    let mut s = Session::new(Some(p));
+    s.col = 1;
+    s.anchor = Some((0, 1));
+    s.row = 1;
+    s.col = 2;
+    s.copyCells().unwrap();
+    assert_eq!(s.clipboard, "a\t1\nb\t2");
+    assert!(s.matrixChange("x", true).is_err());
+    safe(&mut s);
+    assert!(s.matrixChange("1", false).is_err());
+    s.ask(Paste);
+    s.form.as_mut().unwrap().fields[0].1 = "x\t3\ny\t-4".into();
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(s.pending(), 0);
+    s.form.as_mut().unwrap().fields[0].1 = "text:001\t3\n\"a\tb\"\t4".into();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.pending(), 1);
+    assert_eq!(display(&s.grid.rows[1][1]), "a\tb");
+    s.history(false).unwrap();
+    assert_eq!(display(&s.grid.rows[0][1]), "a");
+    s.history(true).unwrap();
+    check(&mut s);
+    assert_eq!(read(&dir, "matrix.db"), "a");
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&dir, "matrix.db"), "001");
+    s.row = 0;
+    for col in [0, 3] {
+        s.col = col;
+        assert!(s.matrixChange("42", true).is_err());
+    }
+}
+
+#[test]
+fn queuedFill() {
+    let (d, mut s) = fixture();
+    s.db.as_mut().unwrap().queued = true;
+    safe(&mut s);
+    s.anchor = Some((0, 1));
+    s.row = 1;
+    s.col = 1;
+    s.ask(Fill);
+    s.form.as_mut().unwrap().fields[0].1 = "both".into();
+    s.submit();
+    ok(&s);
+    assert!(s.grid.rows.iter().all(|r| display(&r[1]) == "both"));
+    check(&mut s);
+    assert_eq!(read(&d, "test.db"), "old");
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&d, "test.db"), "both");
+}
+
+#[test]
+fn blobRoundTrip() {
+    let (d, mut s) = fixture();
+    let bytes: Vec<_> = (0..=255u8).cycle().take(70000).collect();
+    let input = d.path().join("input.bin");
+    let output = d.path().join("file.bin");
+    std::fs::write(&input, &bytes).unwrap();
+    s.col = 1;
+    safe(&mut s);
+    s.ask(Blob);
+    s.form.as_mut().unwrap().fields[0].1 = input.display().to_string();
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    assert_eq!(read(&d, "test.db"), "old");
+    s.submit();
+    ok(&s);
+    drop(s);
+    let mut s = Session::new(Some(d.path().join("test.db")));
+    s.col = 1;
+    s.ask(Blob);
+    ok(&s);
+    let f = s.form.as_mut().unwrap();
+    assert_eq!(f.choices.len(), 1);
+    f.blobPage(true, 16);
+    assert!(f.note.contains("00000080"));
+    s.submit();
+    ok(&s);
+    for path in [
+        &input,
+        &d.path().join("test.db-wal"),
+        &d.path().join("test.db.bak2"),
+    ] {
+        s.form.as_mut().unwrap().fields[0].1 = path.display().to_string();
+        s.submit();
+        assert!(!s.error.is_empty());
+    }
+    s.form.as_mut().unwrap().fields[0].1 = output.display().to_string();
+    s.submit();
+    ok(&s);
+    assert!(!output.exists());
+    s.submit();
+    ok(&s);
+    assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    assert!(crate::editing::export(&output, b"collision").is_err());
+}
+
+#[test]
+fn tableDesigner() {
+    let (d, mut s) = fixture();
+    safe(&mut s);
+    s.ask(Table);
+    let f = s.form.as_mut().unwrap();
+    f.fields[0].1 = "songs".into();
+    for name in ["title", "year", "discard"] {
+        f.designerColumn(true);
+        f.fields[f.focus].1 = name.into();
+    }
+    f.designerColumn(false);
+    f.fields[6].1 = "INTEGER NOT NULL".into();
+    s.submit();
+    assert!(!s.error.is_empty());
+    s.form.as_mut().unwrap().fields[6].1 = "INTEGER".into();
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    let c = Connection::open(d.path().join("test.db")).unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT group_concat(name||' '||type) FROM pragma_table_info('songs')",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "id INTEGER,title TEXT,year INTEGER"
+    );
 }

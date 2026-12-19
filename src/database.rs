@@ -71,12 +71,22 @@ pub struct Object {
 }
 #[derive(Clone)]
 pub struct Change {
+    pub parts: Vec<Change>,
     pub sql: String,
     pub args: Vec<Value>,
     pub title: String,
     pub kind: Kind,
     pub affected: Option<u64>,
     pub target: Option<RowTarget>,
+}
+impl Change {
+    fn steps(&self) -> &[Self] {
+        if self.parts.is_empty() {
+            std::slice::from_ref(self)
+        } else {
+            &self.parts
+        }
+    }
 }
 #[derive(Clone)]
 pub struct RowTarget {
@@ -86,6 +96,7 @@ pub struct RowTarget {
 }
 #[derive(Clone, PartialEq)]
 pub enum Kind {
+    Script,
     Row,
     Schema,
     Column(String),
@@ -200,6 +211,19 @@ fn restricted<T>(
     result
 }
 fn apply(db: &mut Connection, c: &Change, mode: Mode) -> Result<u64> {
+    if !c.parts.is_empty() {
+        let mut total = 0;
+        for (i, part) in c.parts.iter().enumerate() {
+            total += apply(db, part, mode).with_context(|| format!("第 {} 个单元格", i + 1))?;
+        }
+        return Ok(total);
+    }
+    if c.kind == Kind::Script {
+        ensure!(mode == Mode::Full, "仅完全放行可执行脚本");
+        let before = db.total_changes();
+        restricted(db, false, true, |db| crate::sql::script(db, &c.sql, true))?;
+        return Ok(db.total_changes() - before);
+    }
     ensure!(
         mode != Mode::Read && (c.kind != Kind::Raw || mode == Mode::Full),
         "此模式不允许该操作"
@@ -325,30 +349,40 @@ impl Database {
         ensure!(self.mode != Mode::Read, "只读模式");
         self.unchanged()?;
         if self.queued {
-            if let Some(t) = &op.target {
+            for step in op.steps() {
+                if let Some(t) = &step.target {
+                    ensure!(
+                        !self.changes.iter().flat_map(Change::steps).any(|c| c
+                            .target
+                            .as_ref()
+                            .is_some_and(|p| p.table == t.table
+                                && p.keys == t.keys
+                                && p.column.is_none())),
+                        "此行已标记删除"
+                    );
+                }
                 ensure!(
-                    !self.changes.iter().any(|c| c
-                        .target
-                        .as_ref()
-                        .is_some_and(|p| p.table == t.table
-                            && p.keys == t.keys
-                            && p.column.is_none())),
-                    "此行已标记删除"
+                    self.mode == Mode::Full || !matches!(step.kind, Kind::Raw | Kind::Script),
+                    "仅完全放行可执行手写修改"
                 );
+                restricted(
+                    &mut self.source,
+                    false,
+                    matches!(step.kind, Kind::Raw | Kind::Script),
+                    |db| {
+                        if step.kind == Kind::Script {
+                            return crate::sql::script(db, &step.sql, false);
+                        }
+                        let stmt = db.prepare(&step.sql)?;
+                        ensure!(
+                            !stmt.readonly() && stmt.column_count() == 0,
+                            "仅支持无结果集的单条写入"
+                        );
+                        ensure!(stmt.parameter_count() == step.args.len(), "参数数量不符");
+                        Ok(())
+                    },
+                )?;
             }
-            ensure!(
-                self.mode == Mode::Full || op.kind != Kind::Raw,
-                "仅完全放行可执行手写修改"
-            );
-            restricted(&mut self.source, false, op.kind == Kind::Raw, |db| {
-                let stmt = db.prepare(&op.sql)?;
-                ensure!(
-                    !stmt.readonly() && stmt.column_count() == 0,
-                    "仅支持无结果集的单条写入"
-                );
-                ensure!(stmt.parameter_count() == op.args.len(), "参数数量不符");
-                Ok(())
-            })?;
             self.changes.push(op);
             return Ok(());
         }
@@ -496,6 +530,34 @@ impl Database {
     pub fn interrupt(&self) -> rusqlite::InterruptHandle {
         self.db().get_interrupt_handle()
     }
+    pub fn readBlob(
+        &self,
+        table: &str,
+        column: &str,
+        keys: &[String],
+        values: &[Value],
+    ) -> Result<Vec<u8>> {
+        self.unchanged()?;
+        ensure!(
+            !keys.is_empty() && keys.len() == values.len(),
+            "缺少唯一行标识"
+        );
+        let condition = keys
+            .iter()
+            .map(|k| format!("{} IS ?", quote(k)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!(
+            "SELECT {} FROM main.{} WHERE {condition}",
+            quote(column),
+            quote(table)
+        );
+        let bytes = self
+            .db()
+            .query_row(&sql, params_from_iter(values), |r| r.get(0))?;
+        self.unchanged()?;
+        Ok(bytes)
+    }
     pub fn read(&mut self, v: &View, boundary: Option<(i64, bool)>) -> Result<Grid> {
         if !v.query.is_empty() {
             let db = self.shadow.as_mut().unwrap_or(&mut self.source);
@@ -628,7 +690,7 @@ impl Database {
             grid.more = true;
         }
         if self.queued {
-            for c in &self.changes {
+            for c in self.changes.iter().flat_map(Change::steps) {
                 if let Some(t) = &c.target
                     && t.table == v.table
                     && let Some(i) = grid.keys.iter().position(|k| *k == t.keys)

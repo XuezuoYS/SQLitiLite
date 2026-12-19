@@ -284,6 +284,8 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 let y = 7 + n as u16;
                 let (fg, bg) = if first + n == s.row && active {
                     (BG, MINT)
+                } else if s.anchor.is_some() && s.selected(first + n, j) {
+                    (MINT, ACTIVE)
                 } else if first + n == s.row {
                     (LIGHT, ACTIVE)
                 } else if n % 2 == 1 {
@@ -298,7 +300,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                     y,
                     size - 2,
                     &display(&r[j]),
-                    if mono && first + n == s.row && active {
+                    if mono && s.selected(first + n, j) {
                         style(fg, bg).reversed()
                     } else {
                         style(fg, bg)
@@ -349,8 +351,14 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             )
         }
     }
+    let range = format!(
+        "{}    Ctrl+C 复制    Ctrl+V 粘贴    Ctrl+F 填充    Esc 取消",
+        s.selectionLabel()
+    );
     let msg = if !s.error.is_empty() {
         &s.error
+    } else if s.anchor.is_some() {
+        &range
     } else if let Some(note) = s.queueNotice() {
         note
     } else if !s.message.is_empty() {
@@ -412,7 +420,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         );
     }
     if let Some(form) = &s.form {
-        let mw = (w - 6).min(78);
+        let mw = (w - 6).min(if form.sql() { 100 } else { 78 });
         let mh = (h - 2).min(if form.action == Settings { 15 } else { 24 });
         let r = Rect::new((w - mw) / 2, (h - mh) / 2, mw, mh);
         f.render_widget(Clear, r);
@@ -427,14 +435,64 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         let y = r.y + 2;
         let width = mw - 6;
         let bottom = r.bottom() - 3;
+        if form.sql() || form.action == Paste {
+            drawEditor(f, s, r, cursor);
+            return;
+        }
+        if form.action == Blob {
+            let dump = crate::editing::dump(form.bytes.as_deref().unwrap(), form.offset, 8);
+            let top = r.y + 1 + (mh - 14) / 3;
+            for (i, line) in dump.lines().enumerate() {
+                let row = top + i as u16;
+                if i == 0 {
+                    label(f, x, row, width, line, style(MINT, BAR).bold());
+                    continue;
+                }
+                let bg = if i % 2 == 0 { BG } else { BAR };
+                paint(f, Rect::new(x, row, width, 1), bg);
+                label(f, x, row, 10, &line[..8], style(DIM, bg));
+                label(f, x + 11, row, 24, &line[11..35], style(LIGHT, bg));
+                label(f, x + 37, row, width - 37, &line[37..], style(MINT, bg));
+            }
+            for (i, item) in form.choices.iter().enumerate() {
+                let n = (i + 1).to_string();
+                let selected = form.fields[0].1 == n;
+                label(
+                    f,
+                    x + i as u16 * 23,
+                    bottom - 1,
+                    23,
+                    &format!(" {n}  {item} "),
+                    if selected {
+                        style(BG, MINT).bold()
+                    } else {
+                        style(LIGHT, BAR)
+                    },
+                );
+            }
+            label(f, x, bottom, width, &s.error, style(WARN, BAR));
+            keys(
+                f,
+                Rect::new(x - 1, bottom + 1, width + 2, 1),
+                &[("Enter", "下一步"), ("Esc", "取消"), ("PgUp/Dn", "翻页")],
+            );
+            return;
+        }
         let field = form.fields.get(form.focus);
         let textH = mh - if field.is_some() { 11 } else { 6 };
-        let preview = if form.action == Insert {
+        let preview = if form.action == Table {
+            textH
+                .saturating_sub(4)
+                .min(3 + (form.fields.len() as u16 - 3) / 2)
+        } else if form.action == Insert {
             textH.saturating_sub(4).min(form.fields.len() as u16)
         } else {
             0
         };
         let mut lines = String::new();
+        if form.action == Table {
+            lines.push_str("Ctrl+N 添加列   Ctrl+D 移除列   F3 切换类型\n");
+        }
         for (i, item) in form.choices.iter().enumerate() {
             let num = (i + 1).to_string();
             let active = form.fields[0].1 == num;
@@ -455,7 +513,56 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 .style(style(LIGHT, BAR)),
             Rect::new(x, y, width, textH - preview),
         );
-        if preview > 0 {
+        if form.action == Table && preview > 0 {
+            let focus = if form.focus < 3 {
+                form.focus
+            } else {
+                3 + (form.focus - 3) / 2
+            };
+            let start = (focus + 1).saturating_sub(preview as usize);
+            for i in start..start + preview as usize {
+                let row = y + textH - preview + (i - start) as u16;
+                let idx = if i < 3 { i } else { 3 + 2 * (i - 3) };
+                let bg = if focus == i { ACTIVE } else { BG };
+                paint(f, Rect::new(x, row, width, 1), bg);
+                let name = match i {
+                    0 => "表名".into(),
+                    1 => "主键".into(),
+                    2 => "快速输入".into(),
+                    _ => format!("列 {:02}", i - 2),
+                };
+                let ty = match i {
+                    1 => "INTEGER  PK",
+                    3.. => &form.fields[idx + 1].1,
+                    _ => "",
+                };
+                let value = &form.fields[idx].1;
+                label(f, x + 1, row, 10, &name, style(DIM, bg));
+                label(
+                    f,
+                    x + 12,
+                    row,
+                    width - 26,
+                    if value.is_empty() { "—" } else { value },
+                    style(if idx == form.focus { MINT } else { LIGHT }, bg),
+                );
+                label(
+                    f,
+                    x + width - 13,
+                    row,
+                    13,
+                    ty,
+                    style(
+                        if i >= 3 && form.focus == idx + 1 {
+                            MINT
+                        } else {
+                            DIM
+                        },
+                        bg,
+                    ),
+                );
+            }
+        } else if preview > 0 {
             let start = (form.focus + 1).saturating_sub(preview as usize);
             let nameWidth = width / 3;
             for (i, (name, value)) in form
@@ -581,9 +688,195 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     }
 }
 
+fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
+    use crate::sql::Tone;
+    let form = s.form.as_ref().unwrap();
+    let value = &form.fields[0].1;
+    let cursor = value.floor_char_boundary(cursor.min(value.len()));
+    let prefix = &value[..cursor];
+    let active = prefix.matches('\n').count();
+    let col = clean(prefix.rsplit('\n').next().unwrap_or_default()).width();
+    let x = r.x + 2;
+    let width = r.width - 4;
+    let y = r.y + 5;
+    let height = r.height - 10;
+    let start = (active + 1).saturating_sub(height as usize);
+    let left = col.saturating_sub((width - 8) as usize);
+    f.render_widget(
+        Paragraph::new(form.note.as_str())
+            .wrap(Wrap { trim: false })
+            .style(style(DIM, BAR)),
+        Rect::new(x, r.y + 2, width, 2),
+    );
+    paint(f, Rect::new(x, y, width, height), BG);
+    let mut rows = vec![Vec::new(); height as usize];
+    let mut row = 0;
+    for (part, tone) in crate::sql::tokens(value) {
+        let color = match tone {
+            Tone::Keyword => MINT,
+            Tone::String => Color::Rgb(255, 202, 133),
+            Tone::Number => Color::Rgb(209, 167, 255),
+            Tone::Comment => DIM,
+            Tone::Name => Color::Rgb(134, 201, 255),
+            Tone::Plain => LIGHT,
+        };
+        for (i, line) in part.split('\n').enumerate() {
+            if i != 0 {
+                row += 1;
+            }
+            if (start..start + height as usize).contains(&row) {
+                let bg = if row == active { ACTIVE } else { BG };
+                rows[row - start].push(Span::styled(clean(line), style(color, bg)));
+            }
+        }
+    }
+    for (index, spans) in rows.into_iter().enumerate() {
+        let n = start + index;
+        if n > row {
+            break;
+        }
+        let pos = y + index as u16;
+        let bg = if n == active { ACTIVE } else { BG };
+        label(
+            f,
+            x,
+            pos,
+            5,
+            &format!("{:>4}", n + 1),
+            style(if n == active { MINT } else { DIM }, bg),
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(spans))
+                .bg(bg)
+                .scroll((0, left.min(u16::MAX as usize) as u16)),
+            Rect::new(x + 6, pos, width - 6, 1),
+        );
+    }
+    f.set_cursor_position((x + 6 + (col - left) as u16, y + (active - start) as u16));
+    if s.error.is_empty() {
+        label(
+            f,
+            x,
+            r.bottom() - 4,
+            width,
+            &format!(
+                "第 {} 行    第 {} 列    ·    {} B",
+                active + 1,
+                col + 1,
+                value.len()
+            ),
+            style(DIM, BAR),
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(clean(&s.error))
+                .wrap(Wrap { trim: false })
+                .style(style(WARN, BAR)),
+            Rect::new(x, r.bottom() - 5, width, 3),
+        );
+    }
+    keys(
+        f,
+        Rect::new(x, r.bottom() - 2, width, 1),
+        &[
+            ("Enter", form.accept()),
+            ("F2", "换行"),
+            ("Tab", if form.sql() { "缩进" } else { "分列" }),
+            ("^U", "清空"),
+            ("Esc", "取消"),
+        ],
+    );
+}
+
 fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
     let form = s.form.as_mut().unwrap();
+    if form.action == Table {
+        match k.code {
+            K::Char(ch @ ('n' | 'd')) if k.modifiers.contains(M::CONTROL) => {
+                form.designerColumn(ch == 'n');
+                *cursor = form.fields[form.focus].1.len();
+                return;
+            }
+            K::F(3) if form.focus >= 3 => {
+                form.focus += form.focus % 2;
+                let ty = &mut form.fields[form.focus].1;
+                let types = ["TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB"];
+                *ty = types[types
+                    .iter()
+                    .position(|t| *t == ty)
+                    .map_or(0, |n| (n + 1) % types.len())]
+                .into();
+                *cursor = ty.len();
+                return;
+            }
+            _ => {}
+        }
+    }
+    if form.sql() || form.action == Paste {
+        let value = &mut form.fields[0].1;
+        let lineStart = value[..*cursor].rfind('\n').map_or(0, |n| n + 1);
+        let lineEnd = value[*cursor..]
+            .find('\n')
+            .map_or(value.len(), |n| *cursor + n);
+        match k.code {
+            K::F(2) => {
+                let indent = if form.action == Paste {
+                    String::new()
+                } else {
+                    crate::sql::indent(&value[..*cursor])
+                };
+                value.insert(*cursor, '\n');
+                *cursor += 1;
+                value.insert_str(*cursor, &indent);
+                *cursor += indent.len();
+                return;
+            }
+            K::Tab => {
+                let gap = if form.action == Paste { "\t" } else { "    " };
+                value.insert_str(*cursor, gap);
+                *cursor += gap.len();
+                return;
+            }
+            K::Home => {
+                *cursor = lineStart;
+                return;
+            }
+            K::End => {
+                *cursor = lineEnd;
+                return;
+            }
+            K::Up | K::Down => {
+                let col = value[lineStart..*cursor].chars().count();
+                let (start, end) = if k.code == K::Up {
+                    if lineStart == 0 {
+                        return;
+                    }
+                    (
+                        value[..lineStart - 1].rfind('\n').map_or(0, |i| i + 1),
+                        lineStart - 1,
+                    )
+                } else {
+                    if lineEnd == value.len() {
+                        return;
+                    }
+                    (
+                        lineEnd + 1,
+                        value[lineEnd + 1..]
+                            .find('\n')
+                            .map_or(value.len(), |i| lineEnd + 1 + i),
+                    )
+                };
+                *cursor = value[start..end]
+                    .char_indices()
+                    .nth(col)
+                    .map_or(end, |(n, _)| start + n);
+                return;
+            }
+            _ => {}
+        }
+    }
     match k.code {
+        K::PageDown | K::PageUp if form.action == Blob => form.blobPage(k.code == K::PageDown, 8),
         K::Esc => s.cancel(),
         K::Char('l') if k.modifiers.contains(M::CONTROL) && form.action == Query => s.ask(Recent),
         K::Enter if k.kind == KeyEventKind::Press => s.submitInteractive(),
@@ -649,7 +942,13 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
             K::Char('o') => s.ask(Open),
             K::Char('k') => s.ask(Create),
             K::Char('l') => s.ask(Recent),
-            K::Char('q' | 'c') => s.requestQuit(),
+            K::Char('q') => s.requestQuit(),
+            K::Char('c') => s.run(Session::copyCells),
+            K::Char('v') => s.ask(Paste),
+            K::Char('f') => s.ask(Fill),
+            K::Char('g') => s.ask(Blob),
+            K::Char('t') => s.ask(Script),
+            K::Char('p') => s.ask(Plan),
             K::Char('s') => s.ask(Review),
             K::Char('d') => s.ask(Discard),
             K::Char('b') => s.ask(Settings),
@@ -662,7 +961,11 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         }
         return;
     }
+    if !*side && matches!(k.code, K::Up | K::Down | K::Left | K::Right) {
+        s.extendSelection(k.modifiers.contains(M::SHIFT));
+    }
     match k.code {
+        K::Esc => s.anchor = None,
         K::Char('q') => s.requestQuit(),
         K::Char('o') => s.ask(Open),
         K::Char('s') if k.modifiers.contains(M::ALT) => s.run(|a| a.tab(!a.view.schema)),
@@ -709,6 +1012,7 @@ pub fn run(mut s: Session) -> Result<()> {
         "TUI 需要交互式终端。SSH 请分配 PTY。"
     );
     let mut term = ratatui::try_init()?;
+    let bracketed = crossterm::execute!(stdout(), event::EnableBracketedPaste).is_ok();
     let result = (|| -> Result<()> {
         let (mut side, mut cursor) = (false, 0);
         while !s.quit {
@@ -745,7 +1049,23 @@ pub fn run(mut s: Session) -> Result<()> {
                 f.initial = false
             }
             term.draw(|f| draw(f, &s, side, cursor))?;
-            if let Event::Key(k) = event::read()?
+            let event = event::read()?;
+            if let Event::Paste(text) = event {
+                if let Some(form) = s.form.as_mut() {
+                    let text = if form.sql() {
+                        text.replace("\r\n", "\n").replace('\r', "\n")
+                    } else {
+                        text
+                    };
+                    if let Some((_, v)) = form.fields.get_mut(form.focus) {
+                        v.insert_str(cursor, &text);
+                        cursor += text.len();
+                    }
+                } else {
+                    s.clipboard = text;
+                    s.ask(Paste);
+                }
+            } else if let Event::Key(k) = event
                 && k.kind != KeyEventKind::Release
             {
                 if s.form.is_some() {
@@ -757,6 +1077,9 @@ pub fn run(mut s: Session) -> Result<()> {
         }
         Ok(())
     })();
+    if bracketed {
+        let _ = crossterm::execute!(stdout(), event::DisableBracketedPaste);
+    }
     ratatui::restore();
     result
 }

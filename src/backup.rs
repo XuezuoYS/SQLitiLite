@@ -51,7 +51,17 @@ fn vacant(path: &Path) -> Result<bool> {
     }
 }
 pub fn newTarget(path: &Path) -> Result<PathBuf> {
-    let name = path.file_name().context("请填写新数据库文件名")?;
+    let name = path.file_name().context("请填写新文件名")?;
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    ensure!(
+        !["-wal", "-journal", "-shm", ".sbl-pending", ".sbl-backups"]
+            .iter()
+            .any(|s| lower.ends_with(s))
+            && !lower
+                .rsplit_once(".bak")
+                .is_some_and(|(_, tail)| tail.bytes().all(|n| n.is_ascii_digit())),
+        "请避开 SQLite 日志和备份文件名"
+    );
     ensure!(
         path.to_string_lossy()
             .rsplit(std::path::is_separator)

@@ -85,11 +85,11 @@ impl Session {
     pub fn submitInteractive(&mut self) {
         let Some(f) = self.form.as_ref() else { return };
         match f.action {
-            Query | Filter => self.background("正在查询", true, Session::submit),
+            Query | Filter | Plan => self.background("正在查询", true, Session::submit),
             Confirm => self.background("正在校验备份并写入", false, Session::submit),
             RestoreConfirm => self.background("正在备份当前库并恢复", false, Session::submit),
-            Edit | Insert | Delete | Write | Column | Table | Index | RenameColumn
-            | RenameTable | DropColumn | DropTable | DropIndex => {
+            Edit | Insert | Delete | Write | Script | Fill | Paste | BlobImport | Column
+            | Table | Index | RenameColumn | RenameTable | DropColumn | DropTable | DropIndex => {
                 self.background("正在暂存修改", false, Session::submit)
             }
             _ => self.submit(),

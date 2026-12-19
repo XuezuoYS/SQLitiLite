@@ -218,8 +218,36 @@ impl Workspace {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
+        if key(Key::Escape) {
+            s.anchor = None;
+        }
+        if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) || (ctrl && key(Key::C))
+        {
+            s.run(Session::copyCells);
+            if s.error.is_empty() {
+                ui.ctx().copy_text(s.clipboard.clone());
+            }
+            return;
+        }
+        let pasted = ui.input_mut(|i| {
+            let idx = i.events.iter().position(|e| matches!(e, Event::Paste(_)))?;
+            if let Event::Paste(text) = i.events.remove(idx) {
+                Some(text)
+            } else {
+                None
+            }
+        });
+        if let Some(text) = pasted {
+            s.clipboard = text;
+            s.ask(Paste);
+            return;
+        }
         if ctrl {
             for (k, a) in [
+                (Key::F, Fill),
+                (Key::G, Blob),
+                (Key::T, Script),
+                (Key::P, Plan),
                 (Key::S, Review),
                 (Key::N, Insert),
                 (Key::E, Duplicate),
@@ -268,6 +296,7 @@ impl Workspace {
             s.browse(move |a| a.page(next))
         }
         if key(Key::ArrowDown) || key(Key::ArrowUp) || key(Key::ArrowLeft) || key(Key::ArrowRight) {
+            s.extendSelection(ui.input(|i| i.modifiers.shift));
             s.row = (s.row + key(Key::ArrowDown) as usize)
                 .saturating_sub(key(Key::ArrowUp) as usize)
                 .min(s.grid.rows.len().saturating_sub(1));
@@ -563,6 +592,43 @@ impl Workspace {
         if mode == Mode::Full && button(ui, boxAt(l + 237., 124., 88., 29.), "写入 SQL", false) {
             s.ask(Write)
         }
+        let toolsX = l + if mode == Mode::Full { 334. } else { 237. };
+        ui.scope_builder(
+            UiBuilder::new().max_rect(boxAt(toolsX, 124., 100., 30.)),
+            |ui| {
+                ui.spacing_mut().button_padding = vec2(16., 6.);
+                let idle = &mut ui.visuals_mut().widgets.inactive;
+                idle.weak_bg_fill = WHITE;
+                idle.bg_stroke = Stroke::new(1., LINE);
+                idle.corner_radius = 6.into();
+                ui.menu_button(RichText::new("更多操作").color(INK).size(14.), |ui| {
+                    if ui.button("复制选区    Ctrl+C").clicked() {
+                        s.run(Session::copyCells);
+                        if s.error.is_empty() {
+                            ui.ctx().copy_text(s.clipboard.clone());
+                        }
+                        ui.close();
+                    }
+                    for (title, action) in [
+                        ("粘贴数据    Ctrl+V", Paste),
+                        ("填充选区    Ctrl+F", Fill),
+                        ("BLOB 文件    Ctrl+G", Blob),
+                        ("执行计划    Ctrl+P", Plan),
+                        ("写入脚本    Ctrl+T", Script),
+                    ] {
+                        if (action == Script && mode != Mode::Full)
+                            || (matches!(action, Paste | Fill) && mode == Mode::Read)
+                        {
+                            continue;
+                        }
+                        if ui.button(title).clicked() {
+                            s.ask(action);
+                            ui.close();
+                        }
+                    }
+                });
+            },
+        );
         if s.objects.is_empty() && s.view.query.is_empty() && s.pending() == 0 {
             let mid = pos2((l + end) / 2., (h + 120.) / 2.);
             centered(
@@ -711,11 +777,19 @@ impl Workspace {
                         let r = boxAt(x, y, widths[j], rowH);
                         let res = ui.interact(r, Id::unique(("cell", i, j)), Sense::click());
                         if res.clicked() {
+                            if ui.input(|i| i.modifiers.shift) {
+                                s.anchor.get_or_insert((s.row, s.col));
+                            } else {
+                                s.anchor = None;
+                            }
                             s.row = i;
                             s.col = j
                         }
                         if res.double_clicked() {
                             edit = true
+                        }
+                        if s.anchor.is_some() && s.selected(i, j) {
+                            fill(&p, r, 0, C::from_rgb(194, 237, 228));
                         }
                         if i == s.row && j == s.col {
                             fill(&p, r, 0, MINT);
@@ -816,11 +890,73 @@ impl Workspace {
     }
 }
 
+fn sqlLayout(ui: &Ui, buffer: &dyn TextBuffer, width: f32) -> std::sync::Arc<Galley> {
+    use crate::sql::Tone::*;
+    let mut job = text::LayoutJob::default();
+    job.wrap.max_width = width;
+    for (part, tone) in crate::sql::tokens(buffer.as_str()) {
+        let color = match tone {
+            Keyword => C::from_rgb(79, 64, 177),
+            String => ACCENT,
+            Number => C::from_rgb(177, 79, 21),
+            Comment => MUTED,
+            Name => C::from_rgb(26, 101, 155),
+            Plain => INK,
+        };
+        let mut format = TextFormat::simple(FontId::monospace(15.), color);
+        format.line_height = Some(21.);
+        job.append(part, 0., format);
+    }
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+fn designer(ui: &mut Ui, f: &mut crate::session::Form) {
+    let mut remove = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("字段设计").color(INK).strong());
+        if ui.button("＋ 添加列").clicked() {
+            f.designerColumn(true);
+        }
+    });
+    ui.add_space(6.);
+    for (i, pair) in f.fields[3..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut pair[0].1)
+                    .hint_text("列名")
+                    .desired_width(228.)
+                    .margin(6)
+                    .background_color(SURFACE),
+            );
+            ComboBox::from_id_salt(("type", i))
+                .width(136.)
+                .selected_text(&pair[1].1)
+                .show_ui(ui, |ui| {
+                    for ty in ["TEXT", "INTEGER", "REAL", "BLOB", "NUMERIC"] {
+                        ui.selectable_value(&mut pair[1].1, ty.into(), ty);
+                    }
+                });
+            if ui.button(RichText::new("移除").color(RED)).clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        f.focus = 3 + i * 2;
+        f.designerColumn(false);
+    }
+}
+
 fn dialog(ctx: &Context, s: &mut Session) {
     let Some(f) = s.form.as_mut() else { return };
     let plainEnter = matches!(
         f.action,
         Switch
+            | Blob
+            | BlobImport
+            | BlobExport
+            | ExportConfirm
+            | Fill
             | Settings
             | Filter
             | Open
@@ -850,26 +986,50 @@ fn dialog(ctx: &Context, s: &mut Session) {
     let result = Modal::new(Id::unique(("form", f.action as u8)))
         .frame(Frame::new().fill(WHITE).inner_margin(24).corner_radius(12))
         .show(ctx, |ui| {
-            ui.set_width(470.);
+            let sql = f.sql();
+            let width = if sql {
+                (ctx.content_rect().width() - 96.).clamp(470., 680.)
+            } else {
+                470.
+            };
+            ui.set_width(width);
             ui.label(RichText::new(&f.title).size(21.).strong());
             ui.add_space(12.);
             ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.55)
                 .show(ui, |ui| {
-                    if f.action == Structure {
+                    if matches!(f.action, Structure | Blob) {
                         Frame::new()
                             .fill(SURFACE)
                             .corner_radius(7)
                             .inner_margin(12)
                             .show(ui, |ui| {
                                 ui.set_width(433.);
-                                ui.label(RichText::new(&f.note).monospace().size(14.).color(INK));
+                                ui.label(
+                                    RichText::new(&f.note)
+                                        .monospace()
+                                        .size(if f.action == Blob { 12. } else { 14. })
+                                        .color(INK),
+                                );
                             });
+                        if f.action == Blob {
+                            ui.horizontal(|ui| {
+                                if ui.button("上一页").clicked() {
+                                    f.blobPage(false, 16);
+                                }
+                                if ui.button("下一页").clicked() {
+                                    f.blobPage(true, 16);
+                                }
+                            });
+                        }
                     } else if f.action != Switch {
                         ui.label(RichText::new(&f.note).color(MUTED).size(14.));
                     }
                     ui.add_space(10.);
                     for (i, (k, v)) in f.fields.iter_mut().enumerate() {
+                        if f.action == Table && i >= 3 {
+                            break;
+                        }
                         if !f.choices.is_empty() {
                             for (idx, item) in f.choices.iter().enumerate() {
                                 let num = (idx + 1).to_string();
@@ -1001,12 +1161,12 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                 ui.add_space(4.);
                             }
                         } else {
-                            let multiline =
-                                matches!(f.action, Query | Write | Edit) || v.contains('\n');
-                            let sql = matches!(f.action, Query | Write);
+                            let multiline = matches!(f.action, Paste | Edit) || v.contains('\n');
+                            let mut layouter = sqlLayout;
                             let widget = if sql {
                                 TextEdit::multiline(v)
-                                    .desired_rows(7)
+                                    .desired_rows(11)
+                                    .layouter(&mut layouter)
                                     .code_editor()
                                     .font(FontId::monospace(15.))
                                     .background_color(SURFACE)
@@ -1017,12 +1177,34 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             } else {
                                 TextEdit::singleline(v).font(FontId::proportional(16.))
                             };
-                            let res = ui.add(
-                                widget
-                                    .background_color(SURFACE)
-                                    .margin(7)
-                                    .desired_width(450.),
-                            );
+                            let mut output = widget
+                                .background_color(SURFACE)
+                                .margin(if sql { 10 } else { 7 })
+                                .desired_width(width - 20.)
+                                .show(ui);
+                            let res = output.response;
+                            if sql
+                                && res.changed()
+                                && !keyboardSubmit
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                && let Some(range) = output.cursor_range
+                            {
+                                let mut cursor = range.primary;
+                                let pos = v
+                                    .char_indices()
+                                    .nth(cursor.index.into())
+                                    .map_or(v.len(), |(i, _)| i);
+                                if let Some(before) = v[..pos].strip_suffix('\n') {
+                                    let indent = crate::sql::indent(before);
+                                    cursor.index += indent.chars().count();
+                                    v.insert_str(pos, &indent);
+                                    output
+                                        .state
+                                        .cursor
+                                        .set_char_range(Some(text::CCursorRange::one(cursor)));
+                                    output.state.store(ui.ctx(), res.id);
+                                }
+                            }
                             if f.initial && i == 0 {
                                 res.request_focus()
                             }
@@ -1034,9 +1216,9 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                     if res.has_focus() { ACCENT } else { LINE },
                                 );
                             }
-                            if sql {
+                            if sql || f.action==Paste {
                                 ui.label(
-                                    RichText::new("Ctrl+Enter 提交    ·    Esc 取消")
+                                    RichText::new(format!("{} 行    ·    {} B          Ctrl+Enter 提交    ·    Esc 取消",v.lines().count().max(1),v.len()))
                                         .color(MUTED)
                                         .size(13.),
                                 );
@@ -1048,8 +1230,24 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             {
                                 *v = path.display().to_string();
                             }
+                            if matches!(f.action, BlobImport | BlobExport)
+                                && ui.button("选择文件…").clicked()
+                            {
+                                let dialog = rfd::FileDialog::new();
+                                let path = if f.action == BlobImport {
+                                    dialog.pick_file()
+                                } else {
+                                    dialog.save_file()
+                                };
+                                if let Some(p) = path {
+                                    *v = p.display().to_string();
+                                }
+                            }
                         }
                         ui.add_space(8.);
+                    }
+                    if f.action == Table {
+                        designer(ui, f);
                     }
                     f.initial = false;
                     if !s.error.is_empty() {
@@ -1139,10 +1337,17 @@ impl Workspace {
             self.find.clear();
         }
         line(&p, side, h - 32., w, h - 32., LINE);
+        let selection;
         let msg = if !s.error.is_empty() {
             &s.error
         } else if let Some(note) = s.queueNotice() {
             note
+        } else if s.anchor.is_some() {
+            selection = format!(
+                "已选 {}    ·    Ctrl+C 复制    Ctrl+F 填充    Esc 取消",
+                s.selectionLabel()
+            );
+            &selection
         } else if !s.message.is_empty() {
             &s.message
         } else if s.pending() > 0 {
@@ -1228,6 +1433,33 @@ mod tests {
             )
         }
         frame(ctx, app, vec![]);
+    }
+    #[test]
+    fn guiPasteRange() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grid.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO items VALUES(1,'abc'),(2,'xyz')").unwrap();
+        let mut app = Workspace {
+            s: Session::new(Some(path)),
+            find: String::new(),
+            reveal: false,
+        };
+        app.s.db.as_mut().unwrap().switch(Mode::Safe).unwrap();
+        let ctx = Context::default();
+        fonts(&ctx);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![])
+        }
+        key(&ctx, &mut app, Key::ArrowRight, Modifiers::NONE);
+        key(&ctx, &mut app, Key::ArrowDown, Modifiers::SHIFT);
+        frame(&ctx, &mut app, vec![Event::Copy]);
+        assert_eq!(app.s.clipboard, "abc\nxyz");
+        frame(&ctx, &mut app, vec![Event::Paste("一\n二".into())]);
+        assert_eq!(app.s.form.as_ref().unwrap().action, Paste);
+        frame(&ctx, &mut app, vec![]);
+        key(&ctx, &mut app, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(app.s.pending(), 1, "{}", app.s.error);
+        assert_eq!(crate::database::display(&app.s.grid.rows[1][1]), "二");
     }
     #[test]
     fn guiCreate() {
