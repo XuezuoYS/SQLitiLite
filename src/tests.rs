@@ -4,6 +4,163 @@ use crate::{
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
+thread_local! {
+    static FAILURE: std::cell::Cell<Option<(&'static str,std::io::ErrorKind)>> = const {std::cell::Cell::new(None)};
+    pub(crate) static LIMIT_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(crate) fn saveCheckpoint(phase: &str) -> anyhow::Result<()> {
+    if std::env::var("SBL_TEST_CRASH_PHASE").as_deref() == Ok(phase) {
+        std::process::exit(77);
+    }
+    if let Some((point, kind)) = FAILURE.get()
+        && point == phase
+    {
+        FAILURE.set(None);
+        return Err(std::io::Error::from(kind).into());
+    }
+    Ok(())
+}
+
+#[test]
+fn abruptExit() {
+    if let Some(path) = std::env::var_os("SBL_TEST_CRASH_DB") {
+        let mut s = Session::new(Some(path.into()));
+        s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+        s.ask(Write);
+        s.form.as_mut().unwrap().fields[0].1 =
+            "UPDATE items SET v=zeroblob(3145728) WHERE id=1".into();
+        s.submit();
+        ok(&s);
+        check(&mut s);
+        s.submit();
+        panic!("未到达测试中断点 {}", s.error);
+    }
+    for phase in [
+        "snapshot",
+        "rotation",
+        "backupReady",
+        "beforeCommit",
+        "afterCommit",
+    ] {
+        let (dir, mut s) = fixture();
+        safe(&mut s);
+        edit(&mut s, "first");
+        check(&mut s);
+        s.submit();
+        ok(&s);
+        drop(s);
+        let path = dir.path().join("test.db");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::abruptExit", "--nocapture"])
+            .env("SBL_TEST_CRASH_PHASE", phase)
+            .env("SBL_TEST_CRASH_DB", &path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(77),
+            "{phase}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A new writable SQLite connection can roll back a hot journal.
+        if phase == "afterCommit" {
+            assert_eq!(
+                Connection::open(&path)
+                    .unwrap()
+                    .query_row("SELECT length(v) FROM items WHERE id=1", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                3145728
+            );
+        } else {
+            assert_eq!(read(&dir, "test.db"), "first");
+        }
+        crate::backup::verify(&Connection::open(&path).unwrap()).unwrap();
+        if matches!(phase, "snapshot" | "rotation") {
+            assert_eq!(read(&dir, "test.db.sbl-pending"), "first");
+            assert!(crate::backup::inventory(&path).is_err());
+        } else {
+            assert_eq!(read(&dir, "test.db.bak1"), "first");
+            assert_eq!(read(&dir, "test.db.bak2"), "old");
+            assert_eq!(crate::backup::inventory(&path).unwrap().slots.len(), 2);
+        }
+    }
+}
+#[test]
+fn backupIoFailures() {
+    use std::io::ErrorKind::*;
+    for (phase, kind) in [
+        ("snapshot", StorageFull),
+        ("rotation", PermissionDenied),
+        ("beforeCommit", StorageFull),
+    ] {
+        let (dir, mut s) = fixture();
+        safe(&mut s);
+        edit(&mut s, "pending");
+        check(&mut s);
+        FAILURE.set(Some((phase, kind)));
+        s.submit();
+        assert!(FAILURE.get().is_none());
+        assert!(!s.error.is_empty());
+        assert_eq!(read(&dir, "test.db"), "old");
+        assert_eq!(s.pending(), 1);
+        assert_eq!(
+            read(
+                &dir,
+                if phase == "beforeCommit" {
+                    "test.db.bak1"
+                } else {
+                    "test.db.sbl-pending"
+                }
+            ),
+            "old"
+        );
+    }
+}
+#[test]
+fn sqliteFullAfterBackup() {
+    let (dir, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "first");
+    edit(&mut s, &"x".repeat(100_000));
+    check(&mut s);
+    LIMIT_PAGES.set(true);
+    let err = s.db.as_mut().unwrap().commit(3).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<rusqlite::Error>()
+            .unwrap()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    assert_eq!(s.pending(), 2);
+    assert_eq!(read(&dir, "test.db"), "old");
+    assert_eq!(read(&dir, "test.db.bak1"), "old");
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&dir, "test.db").len(), 100_000);
+    assert!(!dir.path().join("test.db.bak2").exists());
+}
+#[test]
+fn commitLockAndPendingMarker() {
+    let (dir, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "pending");
+    let lock = Connection::open(dir.path().join("test.db")).unwrap();
+    lock.execute_batch("BEGIN; SELECT * FROM items;").unwrap();
+    check(&mut s);
+    s.submit();
+    assert!(s.error.contains("提交出错"), "{}", s.error);
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(read(&dir, "test.db"), "old");
+    assert_eq!(read(&dir, "test.db.bak1"), "old");
+    let marker = dir.path().join("test.db.sbl-pending");
+    std::fs::write(&marker, b"unexpected").unwrap();
+    s.submit();
+    assert!(s.error.contains(".sbl-pending"), "{}", s.error);
+    assert_eq!(std::fs::read(marker).unwrap(), b"unexpected");
+    assert_eq!(read(&dir, "test.db"), "old");
+    assert_eq!(s.pending(), 1);
+}
 fn fixture() -> (TempDir, Session) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.db");
@@ -507,6 +664,120 @@ fn foreignKeysAndTriggers() {
         assert_eq!(s.pending(), 0);
         assert_eq!(read(&d, "test.db"), "old")
     }
+}
+
+fn withDependencies(sql: &str) -> (TempDir, Session) {
+    let (d, mut s) = fixture();
+    let path = d.path().join("test.db");
+    drop(s.db.take());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version=23; PRAGMA application_id=987; CREATE TABLE archive(id,v);",
+    )
+    .unwrap();
+    db.execute_batch(sql).unwrap();
+    s.open(&path).unwrap();
+    s.select(s.objects.iter().position(|o| o.name == "items").unwrap())
+        .unwrap();
+    safe(&mut s);
+    (d, s)
+}
+fn addColumn(s: &mut Session, name: &str) {
+    s.ask(Column);
+    s.form.as_mut().unwrap().fields[0].1 = name.into();
+    s.submit();
+}
+#[test]
+fn rejectBrokenDependencies() {
+    for (schema, dependency) in [
+        (
+            "CREATE VIEW export AS SELECT * FROM items UNION ALL SELECT * FROM archive",
+            "export",
+        ),
+        ("CREATE VIEW output AS SELECT * FROM items", "output"),
+        (
+            "CREATE TRIGGER copy AFTER INSERT ON archive BEGIN INSERT INTO items VALUES(new.id,new.v); END",
+            "archive",
+        ),
+        (
+            "CREATE TRIGGER copy AFTER UPDATE OF v ON items BEGIN INSERT INTO archive SELECT * FROM items; END",
+            "items",
+        ),
+        (
+            "CREATE VIEW feed AS SELECT id,v FROM archive; CREATE TRIGGER copy INSTEAD OF INSERT ON feed BEGIN INSERT INTO items VALUES(new.id,new.v); END",
+            "feed",
+        ),
+    ] {
+        for queued in [false, true] {
+            let (d, mut s) = withDependencies(schema);
+            s.db.as_mut().unwrap().queued = queued;
+            addColumn(&mut s, "extra");
+            if queued {
+                ok(&s);
+                check(&mut s);
+                s.submit();
+                assert_eq!(s.pending(), 1);
+                assert_eq!(read(&d, "test.db.bak1"), "old");
+            } else {
+                assert_eq!(s.pending(), 0);
+                assert!(!d.path().join("test.db.bak1").exists());
+            }
+            assert!(
+                s.error.contains(dependency),
+                "{schema} queued={queued} {}",
+                s.error
+            );
+            let db = Connection::open(d.path().join("test.db")).unwrap();
+            assert_eq!(db.prepare("SELECT * FROM items").unwrap().column_count(), 2);
+            assert_eq!(crate::safety::identifiers(&db).unwrap(), (23, 987));
+        }
+    }
+}
+#[test]
+fn compatibleDependenciesAreNotExecuted() {
+    let (d,mut s) = withDependencies(
+        "CREATE VIEW feed AS SELECT id,v FROM items;
+         CREATE TRIGGER copy INSTEAD OF INSERT ON feed BEGIN INSERT INTO items(id,v) VALUES(new.id,new.v); END;
+         CREATE TRIGGER trace AFTER UPDATE ON items BEGIN INSERT INTO archive VALUES(new.id,new.v); END;"
+    );
+    addColumn(&mut s, "_RowId_");
+    assert!(s.error.contains("行号"));
+    s.cancel();
+    addColumn(&mut s, "extra");
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    let db = Connection::open(d.path().join("test.db")).unwrap();
+    assert_eq!(db.prepare("SELECT * FROM items").unwrap().column_count(), 3);
+    assert_eq!(db.prepare("SELECT * FROM feed").unwrap().column_count(), 2);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM archive", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(crate::safety::identifiers(&db).unwrap(), (23, 987));
+}
+#[test]
+fn deferredForeignKeyRollsBack() {
+    let (d, mut s) = withDependencies(
+        "CREATE TABLE child(x REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED); INSERT INTO child VALUES(1)",
+    );
+    s.db.as_mut().unwrap().queued = true;
+    edit(&mut s, "pending");
+    s.ask(Delete);
+    s.submit();
+    ok(&s);
+    check(&mut s);
+    s.submit();
+    assert!(
+        s.error.contains("child") && s.error.contains("items"),
+        "{}",
+        s.error
+    );
+    assert_eq!(s.pending(), 2);
+    assert_eq!(read(&d, "test.db"), "old");
+    assert_eq!(read(&d, "test.db.bak1"), "old");
 }
 #[test]
 fn rowLifecycle() {

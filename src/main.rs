@@ -2,6 +2,7 @@
 mod backup;
 mod database;
 mod gui;
+mod safety;
 mod session;
 mod settings;
 mod tui;

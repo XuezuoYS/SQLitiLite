@@ -690,7 +690,7 @@ impl Session {
             Column => {
                 let mut f = field(
                     "追加可空列",
-                    "旧程序若省略 INSERT 列名，追加列后可能写入失败。",
+                    "追加列会改变 SELECT * 的结果。旧程序若省略 INSERT 列名，写入可能失败。安全模式会检查视图和触发器。",
                     "列名",
                     "",
                 );
@@ -939,7 +939,8 @@ impl Session {
                 db.commit(self.backups)?;
                 self.message = "已保存，备份已验证".into();
                 self.view.query.clear();
-                self.refresh()?
+                self.refresh()
+                    .context("修改已提交，界面刷新失败，请重新打开核对")?
             }
             Discard => {
                 db.discard();
@@ -1071,10 +1072,19 @@ impl Session {
                             columns.join(", ")
                         )
                     }
-                    Column => format!(
-                        "ALTER TABLE {t} ADD COLUMN {}",
-                        columnDefinition(f.value(0), f.value(1))?
-                    ),
+                    Column => {
+                        ensure!(
+                            self.mode() == Mode::Full
+                                || !["rowid", "_rowid_", "oid"]
+                                    .iter()
+                                    .any(|id| f.value(0).eq_ignore_ascii_case(id)),
+                            "安全模式禁止遮蔽 SQLite 行号"
+                        );
+                        format!(
+                            "ALTER TABLE {t} ADD COLUMN {}",
+                            columnDefinition(f.value(0), f.value(1))?
+                        )
+                    }
                     Index => format!(
                         "CREATE INDEX {} ON {t} ({})",
                         validName(f.value(0))?,
@@ -1088,6 +1098,8 @@ impl Session {
                     Write | RenameTable | RenameColumn | DropTable | DropColumn | DropIndex
                 ) {
                     Kind::Raw
+                } else if f.action == Column {
+                    Kind::Column(self.view.table.clone())
                 } else {
                     Kind::Schema
                 };

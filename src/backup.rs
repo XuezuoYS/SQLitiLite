@@ -123,6 +123,10 @@ pub struct Inventory {
     pub slots: Vec<(PathBuf, String)>,
 }
 pub fn inventory(path: &Path) -> Result<Inventory> {
+    ensure!(
+        vacant(&suffix(path, ".sbl-pending"))?,
+        "备份轮换尚未完成，请保留原库、备份、清单和 .sbl-pending，核对后再操作"
+    );
     let manifest = suffix(path, ".sbl-backups");
     let mut result = Inventory::default();
     if !vacant(&manifest)? {
@@ -138,6 +142,7 @@ pub fn inventory(path: &Path) -> Result<Inventory> {
             if *hash == "-" {
                 continue;
             }
+            ensure!(result.slots.len() == i, "备份记录不连续");
             let p = destination(path, hashes.len(), i + 1);
             ensure!(
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -145,8 +150,30 @@ pub fn inventory(path: &Path) -> Result<Inventory> {
             );
             result.slots.push((p, hash.to_string()));
         }
+        ensure!(!result.slots.is_empty(), "备份记录为空");
     }
     Ok(result)
+}
+
+// Directory entries need their own flush on Unix. The files are synced on both platforms.
+fn syncDirectory(_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(_dir)?.sync_all()?;
+    Ok(())
+}
+
+// Keep the source name until the caller has checked the new entry. Never replace
+// a file that appeared after the initial collision check.
+fn publish(source: &Path, target: &Path, hash: &str) -> Result<()> {
+    if fs::hard_link(source, target).is_err() {
+        ensure!(vacant(target)?, "备份目标已被占用 {}", target.display());
+        let mut out = NamedTempFile::new_in(target.parent().context("无效的备份路径")?)?;
+        std::io::copy(&mut File::open(source)?, out.as_file_mut())?;
+        out.as_file().sync_all()?;
+        ensure!(digest(out.path())? == hash, "复制备份后校验失败");
+        out.persist_noclobber(target)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
@@ -180,14 +207,13 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
         out.execute_batch("PRAGMA journal_mode=DELETE;")?;
     }
     let check = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let result: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-    ensure!(result == "ok", "备份校验失败 {result}");
+    verify(&check).context("备份校验失败")?;
     drop(check);
     tmp.as_file().sync_all()?;
     let hash = digest(tmp.path())?;
     if old.first().is_some_and(|e| e.1 == hash && e.0 == slots[0]) && inventory.count == Some(count)
     {
-        return Ok(());
+        return syncDirectory(dir);
     }
     let mut record = NamedTempFile::new_in(dir)?;
     writeln!(record, "sblitilite v1\n{hash}")?;
@@ -200,22 +226,40 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
     let staged = tmp
         .persist_noclobber(&pending)
         .context("存在未完成的备份，请先检查 .sbl-pending")?;
+    staged.sync_all()?;
     drop(staged);
+    syncDirectory(dir)?;
+    #[cfg(test)]
+    crate::tests::saveCheckpoint("snapshot")?;
     let mut retired = Vec::new();
-    for (i, (p, _)) in old.iter().enumerate().rev() {
+    for (i, (p, priorHash)) in old.iter().enumerate().rev() {
         if i + 1 < count {
-            fs::rename(p, &slots[i + 1])?;
+            publish(p, &slots[i + 1], priorHash)?;
+            fs::remove_file(p)?;
         } else {
-            let hold = NamedTempFile::new_in(dir)?.into_temp_path();
+            let hold = tempfile::Builder::new()
+                .prefix("sbl-retired-")
+                .tempfile_in(dir)?
+                .into_temp_path();
             fs::rename(p, &hold)?;
             retired.push(hold.keep()?);
         }
     }
-    fs::rename(&pending, &slots[0])?;
-    record.persist(&manifest)?;
+    publish(&pending, &slots[0], &hash)?;
+    #[cfg(test)]
+    crate::tests::saveCheckpoint("rotation")?;
+    if inventory.count.is_some() {
+        record.persist(&manifest)?.sync_all()?;
+    } else {
+        record.persist_noclobber(&manifest)?.sync_all()?;
+    }
+    syncDirectory(dir)?;
+    ensure!(digest(&slots[0])? == hash, "最终备份校验不符，已停止保存");
     for p in retired {
         fs::remove_file(p)?
     }
+    fs::remove_file(&pending)?;
+    syncDirectory(dir)?;
     Ok(())
 }
 

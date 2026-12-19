@@ -1,4 +1,4 @@
-use crate::backup;
+use crate::{backup, safety};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{
     Connection, OpenFlags,
@@ -84,10 +84,11 @@ pub struct RowTarget {
     pub keys: Vec<Value>,
     pub column: Option<usize>,
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Kind {
     Row,
     Schema,
+    Column(String),
     Raw,
 }
 #[derive(Default, Clone)]
@@ -119,6 +120,7 @@ pub struct Database {
     pub path: PathBuf,
     source: Connection,
     identity: Identity,
+    requiresReopen: bool,
     version: i64,
     shadow: Option<Connection>,
     pub changes: Vec<Change>,
@@ -133,6 +135,17 @@ fn config(db: &Connection) -> Result<()> {
 }
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
+fn openWriter(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    config(&db)?;
+    db.execute_batch("PRAGMA synchronous=EXTRA")?;
+    let journal: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    ensure!(
+        matches!(journal.as_str(), "delete" | "truncate" | "persist" | "wal"),
+        "日志模式无法保护写入，已停止保存"
+    );
+    Ok(db)
 }
 fn authorize(c: AuthContext, read: bool, raw: bool) -> Authorization {
     let ok = match c.action {
@@ -191,6 +204,11 @@ fn apply(db: &mut Connection, c: &Change, mode: Mode) -> Result<u64> {
         mode != Mode::Read && (c.kind != Kind::Raw || mode == Mode::Full),
         "此模式不允许该操作"
     );
+    let schema = match (&c.kind, mode) {
+        (Kind::Column(table), Mode::Safe) => Some(safety::Schema::capture(db, Some(table))?),
+        (Kind::Schema, Mode::Safe) => Some(safety::Schema::capture(db, None)?),
+        _ => None,
+    };
     let before = db.total_changes();
     restricted(db, false, c.kind == Kind::Raw, |db| {
         let mut stmt = db.prepare(&c.sql)?;
@@ -207,6 +225,9 @@ fn apply(db: &mut Connection, c: &Change, mode: Mode) -> Result<u64> {
         }
         Ok(())
     })?;
+    if let Some(schema) = schema {
+        schema.verify(db).context("结构变更未通过兼容性检查")?;
+    }
     Ok(db.total_changes() - before)
 }
 impl Database {
@@ -227,6 +248,7 @@ impl Database {
             path,
             source,
             identity,
+            requiresReopen: false,
             version,
             shadow: None,
             changes: vec![],
@@ -262,6 +284,7 @@ impl Database {
         Ok(self.db().query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL AND tbl_name=? AND name=?)",[table,name],|r|r.get(0))?)
     }
     fn unchanged(&self) -> Result<()> {
+        ensure!(!self.requiresReopen, "上次提交结果需核对，请重新打开数据库");
         ensure!(
             self.identity == identity(&self.path)? && version(&self.source)? == self.version,
             "文件已替换或其他连接已提交修改，请重新打开核对"
@@ -280,11 +303,20 @@ impl Database {
         Ok(copy)
     }
     fn replay(&self, db: &mut Connection, ops: &[Change]) -> Result<()> {
+        let original = (self.mode == Mode::Safe)
+            .then(|| safety::identifiers(db))
+            .transpose()?;
         for op in ops {
             let n = apply(db, op, self.mode)?;
             ensure!(
                 op.affected.is_none_or(|expected| n == expected),
                 "影响行数与预览不符，请核对修改"
+            );
+        }
+        if let Some(ids) = original {
+            ensure!(
+                ids == safety::identifiers(db)?,
+                "安全模式禁止更改库版本和应用标识"
             );
         }
         Ok(())
@@ -389,29 +421,52 @@ impl Database {
             "当前无法写入"
         );
         self.unchanged()?;
-        let mut writer =
-            Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        config(&writer)?;
+        let mut writer = openWriter(&self.path)?;
         writer.execute_batch("BEGIN IMMEDIATE")?;
         // A failed save drops the connection, rolling the transaction back.
         self.unchanged()?;
         backup::create(&self.source, &self.path, count).context("备份失败，未写入")?;
         self.unchanged()?;
-        self.replay(&mut writer, &self.changes)?;
+        #[cfg(test)]
+        crate::tests::saveCheckpoint("backupReady")?;
+        #[cfg(test)]
+        if crate::tests::LIMIT_PAGES.replace(false) {
+            writer.execute_batch("PRAGMA max_page_count=1")?;
+        }
+        self.replay(&mut writer, &self.changes)
+            .context("修改未提交，已保留原库备份")?;
+        if self.mode == Mode::Safe {
+            safety::foreignKeys(&writer).context("安全模式已停止提交，原库备份已保留")?;
+        }
+        #[cfg(test)]
+        crate::tests::saveCheckpoint("beforeCommit")?;
         // BEGIN IMMEDIATE excludes other writers. After a cache spill even our
         // own reader can be locked out, so only recheck the path here.
         ensure!(
             self.identity == identity(&self.path)?,
             "文件已替换，请重新打开核对"
         );
-        writer.execute_batch("COMMIT")?;
+        if let Err(e) = writer.execute_batch("COMMIT") {
+            if !writer.is_autocommit() && writer.execute_batch("ROLLBACK").is_ok() {
+                return Err(e).context("提交出错，已回滚并保留备份");
+            }
+            self.requiresReopen = true;
+            return Err(e).context("提交结果不明，已保留备份。请重新打开核对，勿重复提交");
+        }
+        #[cfg(test)]
+        crate::tests::saveCheckpoint("afterCommit")?;
+        self.requiresReopen = true;
         self.discard();
-        self.version = version(&self.source)?;
-        self.queued = self.source.query_row(
-            "SELECT page_count*page_size > ? FROM pragma_page_count,pragma_page_size",
-            [BUDGET],
-            |r| r.get(0),
-        )?;
+        self.version = version(&self.source).context("已提交，请重新打开核对")?;
+        self.queued = self
+            .source
+            .query_row(
+                "SELECT page_count*page_size > ? FROM pragma_page_count,pragma_page_size",
+                [BUDGET],
+                |r| r.get(0),
+            )
+            .context("已提交，刷新失败，请重新打开核对")?;
+        self.requiresReopen = false;
         Ok(())
     }
     pub fn restore(&self, plan: &backup::Restore, count: usize) -> Result<()> {
@@ -420,9 +475,7 @@ impl Database {
             "恢复需要完全放行且没有暂存修改"
         );
         self.unchanged()?;
-        let mut writer =
-            Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        config(&writer)?;
+        let mut writer = openWriter(&self.path)?;
         let journal: String = writer.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         ensure!(
             matches!(journal.as_str(), "delete" | "truncate" | "persist"),

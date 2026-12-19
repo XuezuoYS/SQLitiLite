@@ -7,6 +7,7 @@ SQLitiLite 用 Rust 2024 和 Cargo 构建。每个平台发布一个 `sblitilite
 | 图形界面 | egui、eframe、Glow | 窗口、表格、键盘和鼠标交互。使用系统中文字体 |
 | 终端界面 | Ratatui、Crossterm | 表格、弹窗、按键、窗口尺寸变化和终端恢复 |
 | 数据层 | rusqlite、内置 SQLite | 只读打开、分页、参数绑定、授权、备份和事务 |
+| 安全检查 | safety.rs | 比较已有对象和视图输出，编译触发器相关语句，检查外键和库标识 |
 | 后台任务 | Rust 标准库线程、SQLite InterruptHandle | 执行查询、暂存、保存与恢复，响应取消查询 |
 | 文件保护 | same-file、tempfile、BLAKE3 | 文件身份、临时备份和备份内容校验 |
 | 全局设置 | Rust 标准库、tempfile | 在用户配置目录读写纯文本 settings.ini |
