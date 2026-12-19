@@ -134,25 +134,65 @@ fn protected() {
     }
 }
 #[test]
-fn rememberBackupCountPerDatabase() {
-    let (dir, mut s) = fixture();
+fn globalBackupCount() {
+    let (dir, _) = fixture();
+    let config = dir.path().join("config/settings.ini");
+    let path = dir.path().join("test.db");
+    let mut s = Session::withConfig(Some(path.clone()), Some(config.clone()));
+    assert!(!config.exists());
     safe(&mut s);
     s.ask(Settings);
     s.form.as_mut().unwrap().fields[0].1 = "9".into();
     s.submit();
-    let path = dir.path().join("test.db");
+    ok(&s);
     assert!(!dir.path().join("test.db.sbl-backups").exists());
     edit(&mut s, "saved");
     check(&mut s);
     s.submit();
     ok(&s);
-    let mut reopened = Session::new(Some(path.clone()));
+    let mut reopened = Session::withConfig(None, Some(config.clone()));
     assert_eq!(reopened.backups, 9);
     let (_other, second) = fixture();
     reopened.open(&second.db.unwrap().path).unwrap();
-    assert_eq!(reopened.backups, 3);
-    reopened.open(&path).unwrap();
     assert_eq!(reopened.backups, 9);
+    reopened.ask(Settings);
+    reopened.form.as_mut().unwrap().fields[0].1 = "1".into();
+    reopened.submit();
+    ok(&reopened);
+    reopened.open(&path).unwrap();
+    assert_eq!(reopened.backups, 1);
+    assert!(dir.path().join("test.db.bak1").exists());
+    edit(&mut s, "second");
+    check(&mut s);
+    assert_eq!(s.backups, 1);
+    crate::settings::save(&config, 7).unwrap();
+    s.submit();
+    assert!(s.error.contains("已变更"));
+    assert_eq!(read(&dir, "test.db"), "saved");
+    s.cancel();
+    crate::settings::save(&config, 1).unwrap();
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(read(&dir, "test.db.bak"), "saved");
+    assert!(!dir.path().join("test.db.bak1").exists());
+}
+#[test]
+fn invalidGlobalSettings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.ini");
+    let mut s = Session::withConfig(None, Some(path.clone()));
+    s.ask(Settings);
+    s.form.as_mut().unwrap().fields[0].1 = "0".into();
+    s.submit();
+    assert!(!s.error.is_empty() && !path.exists());
+    s.cancel();
+    s.ask(Settings);
+    std::fs::write(&path, "foreign").unwrap();
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "foreign");
+    assert_eq!(s.backups, 3);
 }
 #[test]
 fn recallQueryWithoutExecuting() {

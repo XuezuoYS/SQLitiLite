@@ -1,4 +1,4 @@
-use crate::{backup, database::*};
+use crate::{backup, database::*, settings};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::types::Value;
 use std::path::{Path, PathBuf};
@@ -105,7 +105,7 @@ pub struct Session {
     pub error: String,
     pub backups: usize,
     pub quit: bool,
-    defaultBackups: Option<usize>,
+    config: Option<PathBuf>,
     recent: Vec<String>,
     draft: Option<Form>,
     pub revision: u64,
@@ -162,15 +162,29 @@ fn columnDefinition(name: &str, ty: &str) -> Result<String> {
     Ok(format!("{} {ty}", validName(name)?))
 }
 impl Session {
+    #[cfg(test)]
     pub fn new(path: Option<PathBuf>) -> Self {
+        Self::withConfig(path, None)
+    }
+    pub fn withConfig(path: Option<PathBuf>, config: Option<PathBuf>) -> Self {
         let mut app = Self {
-            backups: 3,
+            config,
+            backups: settings::DEFAULT,
             ..Default::default()
         };
         if let Some(path) = path {
             app.run(|s| s.open(&path))
+        } else {
+            app.run(Self::reloadSettings)
         }
         app
+    }
+    fn reloadSettings(&mut self) -> Result<()> {
+        if let Some(path) = &self.config {
+            self.backups = settings::load(path)
+                .with_context(|| format!("请检查全局设置 {}", path.display()))?;
+        }
+        Ok(())
     }
     pub fn run(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) {
         self.error.clear();
@@ -213,13 +227,9 @@ impl Session {
     pub fn open(&mut self, path: &Path) -> Result<()> {
         ensure!(self.pending() == 0, "请先保存或放弃修改");
         let db = Database::open(path)?;
-        self.backups = match backup::inventory(&db.path) {
-            Ok(info) => info.count.or(self.defaultBackups).unwrap_or(3),
-            Err(e) => {
-                self.message = format!("备份记录异常，保存前请检查文件。{e}");
-                self.defaultBackups.unwrap_or(3)
-            }
-        };
+        if let Err(e) = self.reloadSettings() {
+            self.message = format!("{e:#}");
+        }
         self.db = Some(db);
         self.view = View::default();
         self.form = None;
@@ -316,6 +326,9 @@ impl Session {
     }
     pub fn ask(&mut self, a: Action) {
         self.run(|s| {
+            if matches!(a, Settings | Review | RestorePick) {
+                s.reloadSettings()?;
+            }
             let next = s.makeForm(a)?;
             if a == Recent {
                 s.draft = s.form.take().filter(|f| f.action == Query);
@@ -358,12 +371,8 @@ impl Session {
             }
             Settings => {
                 return Ok(field(
-                    "备份设置",
-                    if self.db.is_some() {
-                        "下次备份后记住本库设置。减少代数会在轮换时移除旧备份。"
-                    } else {
-                        "设置本次运行的默认代数。已有备份的库沿用各自的代数。"
-                    },
+                    "全局备份设置",
+                    "所有数据库共用，图形和终端界面均生效。减少代数后，各库在下次备份时移除多余的旧备份。",
                     "保留代数 · 1 到 9",
                     &self.backups.to_string(),
                 ));
@@ -720,6 +729,14 @@ impl Session {
         }
     }
     fn accept(&mut self, f: &Form) -> Result<()> {
+        if matches!(f.action, Confirm | RestoreConfirm)
+            && let Some(path) = &self.config
+        {
+            ensure!(
+                settings::load(path)? == self.backups,
+                "全局备份代数已变更，请取消并重新核对"
+            );
+        }
         match f.action {
             Create => {
                 ensure!(self.pending() == 0, "请先保存或放弃修改");
@@ -747,10 +764,14 @@ impl Session {
             Settings => {
                 let n = f.value(0).parse::<usize>()?;
                 ensure!((1..=9).contains(&n), "范围为 1 到 9");
+                let path = self
+                    .config
+                    .as_deref()
+                    .context("无法定位当前用户的设置目录")?;
+                settings::save(path, n)
+                    .with_context(|| format!("无法保存全局设置 {}", path.display()))?;
                 self.backups = n;
-                if self.db.is_none() {
-                    self.defaultBackups = Some(n);
-                }
+                self.message = format!("已保存全局设置，所有数据库保留 {n} 代备份");
                 return Ok(());
             }
             Quit => {

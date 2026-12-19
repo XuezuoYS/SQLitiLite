@@ -3,6 +3,7 @@ mod backup;
 mod database;
 mod gui;
 mod session;
+mod settings;
 mod tui;
 mod worker;
 use anyhow::{Result, ensure};
@@ -24,7 +25,7 @@ fn main() -> Result<()> {
             path = Some(arg.into())
         }
     }
-    let state = session::Session::new(path);
+    let state = session::Session::withConfig(path, settings::path());
     if terminal {
         tui::run(state)
     } else {

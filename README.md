@@ -86,7 +86,9 @@ chmod +x ./sblitilite
 
 ## 保存与备份
 
-默认保留 3 代，`Ctrl+B` 可选 1 至 9 代。下次完成备份后，这个库会记住自己的代数。减少代数会在轮换时移除较早的备份。打开文件前设置的代数只作为本次运行的默认值。单代用 `app.db.bak`，多代用 `app.db.bak1` 至 `app.db.bakN`，数字越小越新。备份是可独立只读打开的 SQLite 数据库。
+`Ctrl+B` 设置全局备份代数，默认 3 代，可选 1 至 9 代。同一用户的 GUI、TUI 和所有数据库共用这一项设置。确认后立即保存。减少代数不会立即删除文件，各库在下次备份时才会轮换。单代用 `app.db.bak`，多代用 `app.db.bak1` 至 `app.db.bakN`，数字越小越新。备份是可独立只读打开的 SQLite 数据库。
+
+首次保存设置时会创建用户配置文件。Windows 位于 `%APPDATA%\SQLitiLite\settings.ini`，Linux 位于 `$XDG_CONFIG_HOME/SQLitiLite/settings.ini`，未设置该变量时使用 `~/.config/SQLitiLite/settings.ini`。旧版各库的备份清单继续用于核验文件，不再决定保留代数。
 
 同目录的 `.sbl-backups` 记录本程序创建的备份及校验值，请和备份一起保留。备份缺失、校验失败、同名文件冲突或检测到其他程序已提交修改时会停止保存。遇到遗留的 `.sbl-pending`，先保全并检查文件，目前无法自动修复中断的轮换。
 
