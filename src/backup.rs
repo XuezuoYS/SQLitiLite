@@ -50,6 +50,73 @@ fn vacant(path: &Path) -> Result<bool> {
         Ok(_) => Ok(false),
     }
 }
+pub fn newTarget(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().context("请填写新数据库文件名")?;
+    ensure!(
+        path.to_string_lossy()
+            .rsplit(std::path::is_separator)
+            .next()
+            .is_some_and(|n| !matches!(n, "" | "." | "..")),
+        "请填写完整文件名"
+    );
+    #[cfg(windows)]
+    {
+        let name = name.to_string_lossy();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        ensure!(
+            !name.contains([':', '<', '>', '"', '|', '?', '*'])
+                && !name.ends_with([' ', '.'])
+                && !matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+                && !(stem.len() == 4
+                    && stem.ends_with(|c: char| c.is_ascii_digit())
+                    && (stem.starts_with("COM") || stem.starts_with("LPT"))),
+            "请使用有效的 Windows 文件名"
+        );
+    }
+    let parent = path.parent().context("无效路径")?;
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let dir = dir.canonicalize().context("请选择已有的目录")?;
+    ensure!(dir.is_dir(), "父路径不是目录");
+    let target = dir.join(name);
+    ensure!(vacant(&target)?, "文件已存在，请选择其他名称");
+    for ext in ["-wal", "-shm", "-journal", ".sbl-backups", ".sbl-pending"] {
+        ensure!(
+            vacant(&suffix(&target, ext))?,
+            "发现同名数据库的日志或备份 {ext}，请换一个名称"
+        );
+    }
+    for i in 0..=9 {
+        ensure!(
+            vacant(&destination(&target, if i == 0 { 1 } else { 9 }, i))?,
+            "发现同名备份，请换一个名称"
+        );
+    }
+    Ok(target)
+}
+
+pub fn createEmpty(path: &Path) -> Result<()> {
+    ensure!(newTarget(path)? == path, "目标目录已变化");
+    let tmp = NamedTempFile::new_in(path.parent().context("无效路径")?)?;
+    {
+        let db = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // Initialize the SQLite header without creating application objects.
+        db.execute_batch("PRAGMA user_version = 0")?;
+        verify(&db)?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)
+        .context("无法创建文件，不会覆盖已有文件")?;
+    Ok(())
+}
 pub fn inventory(path: &Path) -> Result<Vec<(PathBuf, String)>> {
     let manifest = suffix(path, ".sbl-backups");
     let mut old = vec![];

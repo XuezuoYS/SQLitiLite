@@ -12,6 +12,75 @@ fn fixture() -> (TempDir, Session) {
     assert!(s.error.is_empty(), "{}", s.error);
     (dir, s)
 }
+fn requestCreate(s: &mut Session, path: &std::path::Path) {
+    s.ask(Create);
+    s.form.as_mut().unwrap().fields[0].1 = path.display().to_string();
+    s.submit();
+}
+#[test]
+fn createAndSaveFirstTable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("新建 数据库.db");
+    let mut s = Session::new(None);
+    requestCreate(&mut s, &path);
+    ok(&s);
+    assert_eq!(s.form.as_ref().unwrap().action, CreateConfirm);
+    assert!(!path.exists());
+    s.cancel();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    requestCreate(&mut s, &path);
+    s.submit();
+    ok(&s);
+    assert!(
+        std::fs::read(&path)
+            .unwrap()
+            .starts_with(b"SQLite format 3\0")
+    );
+    assert!(s.objects.is_empty() && s.mode() == Mode::Read);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    safe(&mut s);
+    s.ask(Table);
+    s.form.as_mut().unwrap().fields[0].1 = "notes".into();
+    s.form.as_mut().unwrap().fields[2].1 = "title TEXT); DROP TABLE notes; --".into();
+    s.submit();
+    assert!(!s.error.is_empty() && s.pending() == 0);
+    s.form.as_mut().unwrap().fields[2].1 = "标题 TEXT， score real".into();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.grid.columns.len(), 3);
+    check(&mut s);
+    assert!(Session::new(Some(path.clone())).objects.is_empty());
+    s.submit();
+    ok(&s);
+    assert_eq!(Session::new(Some(path)).objects[0].name, "notes");
+    s.open(&dir.path().join("新建 数据库.db.bak1")).unwrap();
+    assert!(s.objects.is_empty());
+}
+#[test]
+fn protectExistingTargetsAndSession() {
+    let (dir, mut s) = fixture();
+    let path = dir.path().join("new.db");
+    requestCreate(&mut s, &path);
+    ok(&s);
+    std::fs::write(&path, b"original").unwrap();
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert_eq!(s.view.table, "items");
+    for suffix in ["-wal", "-shm", "-journal", ".bak9", ".sbl-backups"] {
+        let name = format!("other{suffix}.db");
+        std::fs::write(dir.path().join(format!("{name}{suffix}")), b"old").unwrap();
+        s.cancel();
+        requestCreate(&mut s, &dir.path().join(name));
+        assert!(!s.error.is_empty());
+    }
+    s.cancel();
+    safe(&mut s);
+    edit(&mut s, "keep");
+    s.ask(Create);
+    assert!(s.form.is_none());
+    assert_eq!(s.pending(), 1);
+}
 fn ok(s: &Session) {
     assert!(s.error.is_empty(), "{}", s.error)
 }

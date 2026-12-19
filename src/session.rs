@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
     Open,
+    Create,
+    CreateConfirm,
     Switch,
     Filter,
     Query,
@@ -36,6 +38,7 @@ pub enum Action {
 use Action::*;
 #[derive(Clone)]
 pub struct Form {
+    target: Option<PathBuf>,
     pub choices: Vec<String>,
     sources: Vec<(PathBuf, String)>,
     pub restore: Option<backup::Restore>,
@@ -50,6 +53,7 @@ pub struct Form {
 impl Form {
     fn new(action: Action, title: &str, note: &str) -> Self {
         Self {
+            target: None,
             choices: Vec::new(),
             sources: Vec::new(),
             restore: None,
@@ -70,7 +74,8 @@ impl Form {
     }
     pub fn accept(&self) -> &'static str {
         match self.action {
-            Review | RestoreCheck | RestorePick => "下一步",
+            Review | RestoreCheck | RestorePick | Create => "下一步",
+            CreateConfirm => "确认创建",
             Structure if !self.choices.is_empty() => "下一步",
             RestoreConfirm => "确认恢复",
             RenameTable | RenameColumn | DropColumn | DropTable | DropIndex => "暂存修改",
@@ -143,6 +148,14 @@ fn validName(s: &str) -> Result<String> {
         "名称不能为空或使用 SQLite 保留名称"
     );
     Ok(quote(s))
+}
+fn columnDefinition(name: &str, ty: &str) -> Result<String> {
+    let ty = ty.trim().to_ascii_uppercase();
+    ensure!(
+        ["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC"].contains(&ty.as_str()),
+        "列类型须为 INTEGER、REAL、TEXT、BLOB 或 NUMERIC"
+    );
+    Ok(format!("{} {ty}", validName(name)?))
 }
 impl Session {
     pub fn new(path: Option<PathBuf>) -> Self {
@@ -303,6 +316,15 @@ impl Session {
             f
         };
         match a {
+            Create => {
+                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                return Ok(field(
+                    "1 / 2    新建数据库",
+                    "输入新文件的路径，例如 notes.db。不会覆盖已有文件。",
+                    "文件路径",
+                    "",
+                ));
+            }
             Open => {
                 ensure!(self.pending() == 0, "请先保存或放弃修改");
                 return Ok(field(
@@ -315,7 +337,7 @@ impl Session {
             Help => {
                 return Ok(simple(
                     "快捷键",
-                    "Ctrl+O  打开文件     F2  编辑模式     F3  筛选\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
+                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  恢复备份\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
                 ));
             }
             Settings => {
@@ -463,7 +485,9 @@ impl Session {
                 "SQL 查询",
                 "每次一条只读查询，结果分页显示。",
                 "SQL",
-                &if self.lastQuery.is_empty() {
+                &if self.lastQuery.is_empty() && self.view.table.is_empty() {
+                    "SELECT name, type FROM sqlite_schema".into()
+                } else if self.lastQuery.is_empty() {
                     format!("SELECT * FROM {}", quote(&self.view.table))
                 } else {
                     self.lastQuery.clone()
@@ -550,8 +574,14 @@ impl Session {
                 f
             }
             Table => {
-                let mut f = field("新建表", "请确认不会与原程序未来的表名冲突。", "表名", "");
+                let mut f = field(
+                    "新建表",
+                    "请确认不会与原程序未来的表名冲突。\n可选列用逗号分隔，例如 title TEXT, price REAL。",
+                    "表名",
+                    "",
+                );
                 f.field("整数主键", "id");
+                f.field("其他可空列（可留空）", "");
                 f
             }
             Column => {
@@ -646,6 +676,27 @@ impl Session {
     }
     fn accept(&mut self, f: &Form) -> Result<()> {
         match f.action {
+            Create => {
+                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                let path = backup::newTarget(Path::new(f.value(0).trim().trim_matches('"')))?;
+                let mut next = Form::new(
+                    CreateConfirm,
+                    "2 / 2    确认创建",
+                    &format!(
+                        "创建空的 SQLite 数据库\n{}\n\n创建后以只读模式打开。按 F2 切换到安全编辑，再按 F8 建表。",
+                        path.display()
+                    ),
+                );
+                next.target = Some(path);
+                self.form = Some(next);
+                return Ok(());
+            }
+            CreateConfirm => {
+                ensure!(self.pending() == 0, "请先保存或放弃修改");
+                let path = f.target.as_ref().context("缺少文件路径")?;
+                backup::createEmpty(path)?;
+                return self.open(path).context("文件已创建，但无法打开");
+            }
             Open => return self.open(Path::new(f.value(0).trim().trim_matches('"'))),
             Help | Inspect => return Ok(()),
             Settings => {
@@ -863,19 +914,28 @@ impl Session {
                         );
                         format!("DROP INDEX {}", validName(f.value(0))?)
                     }
-                    Table => format!(
-                        "CREATE TABLE {} ({} INTEGER PRIMARY KEY)",
-                        validName(f.value(0))?,
-                        validName(f.value(1))?
-                    ),
-                    Column => {
-                        let ty = f.value(1).trim().to_ascii_uppercase();
-                        ensure!(
-                            ["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC"].contains(&ty.as_str()),
-                            "列类型无效"
-                        );
-                        format!("ALTER TABLE {t} ADD COLUMN {} {ty}", validName(f.value(0))?)
+                    Table => {
+                        let mut columns =
+                            vec![format!("{} INTEGER PRIMARY KEY", validName(f.value(1))?)];
+                        if !f.value(2).trim().is_empty() {
+                            for entry in f.value(2).split([',', '，']) {
+                                let (name, ty) = entry
+                                    .trim()
+                                    .split_once(char::is_whitespace)
+                                    .context("按“列名 类型”填写，例如 title TEXT")?;
+                                columns.push(columnDefinition(name, ty)?);
+                            }
+                        }
+                        format!(
+                            "CREATE TABLE {} ({})",
+                            validName(f.value(0))?,
+                            columns.join(", ")
+                        )
                     }
+                    Column => format!(
+                        "ALTER TABLE {t} ADD COLUMN {}",
+                        columnDefinition(f.value(0), f.value(1))?
+                    ),
                     Index => format!(
                         "CREATE INDEX {} ON {t} ({})",
                         validName(f.value(0))?,

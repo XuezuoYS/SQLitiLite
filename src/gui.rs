@@ -206,6 +206,10 @@ impl Workspace {
         }
         let ctrl = ui.input(|i| i.modifiers.command);
         let key = |k| ui.input(|i| i.key_pressed(k));
+        if ctrl && key(Key::K) {
+            s.ask(Create);
+            return;
+        }
         if ctrl && key(Key::O) {
             openFile(s);
             self.find.clear();
@@ -277,7 +281,7 @@ impl Workspace {
         fill(&p, boxAt(0., 0., side, h), 0, NAV);
         mark(&p, 30., 32., 15., TEAL);
         heading(&p, 55., 31., "SQLitiLite", 22., WHITE);
-        let open = boxAt(16., 69., side - 32., 36.);
+        let open = boxAt(16., 69., side - 76., 36.);
         let o = hit(ui, open, "open");
         fill(
             &p,
@@ -289,8 +293,14 @@ impl Workspace {
                 C::from_rgb(42, 60, 77)
             },
         );
-        text(&p, 29., 87., "＋   打开数据库", 14., WHITE);
-        text(&p, side - 74., 87., "Ctrl O", 12., DIM);
+        centered(&p, open, "打开数据库", 14., WHITE);
+        let new = boxAt(side - 52., 69., 36., 36.);
+        let add = hit(ui, new, "newDb").on_hover_text("新建数据库    Ctrl+K");
+        fill(&p, new, 6, if add.hovered() { WHITE } else { TEAL });
+        centered(&p, new, "＋", 20., NAV);
+        if add.clicked() {
+            s.ask(Create)
+        }
         if o.clicked() {
             openFile(s);
             self.find.clear()
@@ -418,16 +428,29 @@ impl Workspace {
         fill(p, logo, 21, NAV);
         mark(p, logo.center().x, logo.center().y, 23., TEAL);
         let at = |y, w, h| Rect::from_center_size(mid + vec2(0., y), vec2(w, h));
-        centered(p, at(30., 400., 44.), "打开本地 SQLite 数据库", 25., INK);
+        centered(p, at(30., 400., 44.), "本地 SQLite 数据库", 25., INK);
         centered(
             p,
             at(71., 500., 28.),
-            "拖入文件或选择路径，默认以只读模式打开",
+            "拖入现有文件，或从一个空数据库开始",
             15.,
             MUTED,
         );
-        if button(ui, at(130., 174., 42.), "选择数据库文件", true) {
+        if button(
+            ui,
+            at(130., 158., 42.).translate(vec2(-85., 0.)),
+            "打开文件    Ctrl+O",
+            true,
+        ) {
             openFile(&mut self.s)
+        }
+        if button(
+            ui,
+            at(130., 158., 42.).translate(vec2(85., 0.)),
+            "新建数据库    Ctrl+K",
+            false,
+        ) {
+            self.s.ask(Create)
         }
         if hit(ui, at(180., 160., 30.), "path").clicked() {
             self.s.ask(Open)
@@ -537,6 +560,30 @@ impl Workspace {
         }
         if mode == Mode::Full && button(ui, boxAt(l + 237., 124., 88., 29.), "写入 SQL", false) {
             s.ask(Write)
+        }
+        if s.objects.is_empty() && s.view.query.is_empty() && s.pending() == 0 {
+            let mid = pos2((l + end) / 2., (h + 120.) / 2.);
+            centered(
+                &p,
+                Rect::from_center_size(mid - vec2(0., 38.), vec2(320., 32.)),
+                "还没有数据表",
+                21.,
+                INK,
+            );
+            let (label, action) = if mode == Mode::Read {
+                ("切换编辑模式    F2", Switch)
+            } else {
+                ("创建第一张表    F8", Table)
+            };
+            if button(
+                ui,
+                Rect::from_center_size(mid + vec2(0., 16.), vec2(190., 42.)),
+                label,
+                true,
+            ) {
+                s.ask(action)
+            }
+            return;
         }
         for (i, t) in ["撤销", "重做", "放弃"].iter().enumerate() {
             let r = boxAt(end - 156. + i as f32 * 52., 122., 52., 36.);
@@ -770,6 +817,8 @@ fn dialog(ctx: &Context, s: &mut Session) {
             | Settings
             | Filter
             | Open
+            | Create
+            | CreateConfirm
             | Help
             | Inspect
             | Review
@@ -923,6 +972,13 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             if f.initial && i == 0 {
                                 res.request_focus()
                             }
+                            if f.action == Create
+                                && ui.button("选择保存位置…").clicked()
+                                && let Some(path) =
+                                    rfd::FileDialog::new().set_file_name("notes.db").save_file()
+                            {
+                                *v = path.display().to_string();
+                            }
                         }
                         ui.add_space(8.);
                     }
@@ -1005,6 +1061,9 @@ impl Workspace {
         }
         let s = &mut self.s;
         fill(&p, boxAt(side, h - 32., w - side, 32.), 0, SURFACE);
+        if s.objects.is_empty() {
+            self.find.clear();
+        }
         line(&p, side, h - 32., w, h - 32., LINE);
         let msg = if !s.error.is_empty() {
             &s.error
@@ -1095,6 +1154,34 @@ mod tests {
             )
         }
         frame(ctx, app, vec![]);
+    }
+    #[test]
+    fn guiCreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.db");
+        let mut app = Workspace {
+            s: Session::new(None),
+            find: String::new(),
+            reveal: false,
+        };
+        let ctx = Context::default();
+        fonts(&ctx);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![])
+        }
+        click(&ctx, &mut app, pos2(778., 456.));
+        assert_eq!(app.s.form.as_ref().unwrap().action, Create);
+        frame(
+            &ctx,
+            &mut app,
+            vec![Event::Text(path.display().to_string())],
+        );
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.s.form.as_ref().unwrap().action, CreateConfirm);
+        assert!(!path.exists());
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert!(path.exists() && app.s.db.is_some(), "{}", app.s.error);
+        assert_eq!(app.s.mode(), Mode::Read);
     }
     #[test]
     fn guiEditAndSave() {

@@ -62,7 +62,9 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         &format!("{}  /  {} 项暂存", mode.label(), s.pending()),
         style(if mode == Mode::Full { WARN } else { MINT }, BAR).bold(),
     );
-    let sideW = if w >= 90 {
+    let sideW = if s.objects.is_empty() {
+        0
+    } else if w >= 90 {
         23
     } else if side {
         20
@@ -118,24 +120,45 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     }
     let l = sideW + 2;
     let width = w - l - 2;
-    if s.db.is_none() {
+    if s.db.is_none() || (s.objects.is_empty() && s.view.query.is_empty() && s.pending() == 0) {
         let y = h / 2;
-        for (i, t) in [
-            "打开本地 SQLite 数据库",
-            "Ctrl+O  输入文件路径",
-            "默认只读    F1  快捷键",
-        ]
-        .iter()
-        .enumerate()
-        {
+        let card = width.min(54);
+        f.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .style(style(DIM, BAR)),
+            Rect::new(l + (width - card) / 2, y - 4, card, 9),
+        );
+        let hints = if s.db.is_none() {
+            [
+                "本地 SQLite 数据库",
+                "Ctrl+O  打开文件    Ctrl+K  新建数据库",
+                "默认只读    F1  快捷键",
+            ]
+        } else {
+            [
+                "还没有数据表",
+                if s.mode() == Mode::Read {
+                    "F2  切换编辑模式    F8  新建表"
+                } else {
+                    "F8  创建第一张表"
+                },
+                "Ctrl+S  核对保存",
+            ]
+        };
+        for (i, t) in hints.iter().enumerate() {
             let x = l + width.saturating_sub(t.width() as u16) / 2;
             label(
                 f,
                 x,
                 y - 2 + i as u16 * 2,
-                width,
+                t.width() as u16,
                 t,
-                style(if i == 1 { MINT } else { LIGHT }, BG),
+                match i {
+                    0 => style(LIGHT, BAR).bold(),
+                    1 => style(MINT, BAR).bold(),
+                    _ => style(DIM, BAR),
+                },
             )
         }
     } else {
@@ -334,6 +357,8 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         &s.message
     } else if s.pending() > 0 {
         "修改仅在内存中，Ctrl+S 核对保存"
+    } else if s.db.is_none() {
+        "支持相对路径和完整路径，Esc 取消"
     } else {
         "Tab 切换区域    PgUp / PgDn 翻页    空格排序"
     };
@@ -347,29 +372,43 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         style(if s.error.is_empty() { DIM } else { WARN }, BG),
     );
     paint(f, Rect::new(0, h - 2, w, 2), BAR);
-    keys(
-        f,
-        Rect::new(0, h - 2, w, 1),
-        &[
-            ("F1", "帮助"),
-            ("^O", "打开"),
-            ("F2", "模式"),
-            ("F3", "筛选"),
-            (
-                "F4",
-                if s.cellAction() == Inspect {
-                    "查看"
-                } else {
-                    "编辑"
-                },
-            ),
-            ("F5", "结构"),
-            ("F6", "SQL"),
-            ("^R", "恢复"),
-            ("^S", "保存"),
-            ("^Q", "退出"),
-        ],
-    );
+    if s.db.is_none() {
+        keys(
+            f,
+            Rect::new(0, h - 2, w, 1),
+            &[
+                ("F1", "帮助"),
+                ("^O", "打开"),
+                ("^K", "新建库"),
+                ("^B", "备份设置"),
+                ("^Q", "退出"),
+            ],
+        );
+    } else {
+        keys(
+            f,
+            Rect::new(0, h - 2, w, 1),
+            &[
+                ("F1", "帮助"),
+                ("^O", "打开"),
+                ("F2", "模式"),
+                ("F3", "筛选"),
+                (
+                    "F4",
+                    if s.cellAction() == Inspect {
+                        "查看"
+                    } else {
+                        "编辑"
+                    },
+                ),
+                ("F5", "结构"),
+                ("F6", "SQL"),
+                ("^R", "恢复"),
+                ("^S", "保存"),
+                ("^Q", "退出"),
+            ],
+        );
+    }
     if let Some(form) = &s.form {
         let mw = (w - 6).min(78);
         let mh = (h - 2).min(24);
@@ -521,6 +560,7 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
     if k.modifiers.contains(M::CONTROL) {
         match k.code {
             K::Char('o') => s.ask(Open),
+            K::Char('k') => s.ask(Create),
             K::Char('q' | 'c') => s.requestQuit(),
             K::Char('s') => s.ask(Review),
             K::Char('d') => s.ask(Discard),
