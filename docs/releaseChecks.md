@@ -1,5 +1,22 @@
 # SQLitiLite 发布核对记录
 
+## 自动发布
+
+在 `master` 上更新 `Cargo.toml` 的版本号，运行 `cargo test` 同步 `Cargo.lock` 并测试。以 0.6.3 为例，提交前把正文换成本次更新内容。
+
+```sh
+git add Cargo.toml Cargo.lock
+git commit -m "bump version 0.6.3" -m "- 增加自动发布和 SHA256 校验文件"
+git tag v0.6.3
+git push --atomic origin master master:release refs/tags/v0.6.3
+```
+
+只有推送到 `release` 才会触发检查。分支最新提交的标题、标签和 Cargo 版本须按上例对应，标签也要指向这次提交。单独补推标签不会触发发布。
+
+Windows 和 Linux x64 都通过测试和打包后，GitHub Actions 才会创建 Release。更新日志取自提交正文，去掉空行，正文为空时显示“无更新内容”。已有的 Release 不会被覆盖。
+
+下载对应平台的文件和同名 `.sha256` 文件，放在同一目录。在 Linux 上运行 `sha256sum -c 文件名.sha256`，在 Windows 上用 PowerShell 运行 `Get-FileHash 文件名`，与校验文件里的哈希值比对，忽略大小写。
+
 ## 0.6.1 发布文件
 
 2026-12-20，使用 [buildRelease.ps1](../buildRelease.ps1) 连续构建两次。两个平台各自的 SHA-256 在两次构建中一致。以下两个文件放在同一个版本目录。

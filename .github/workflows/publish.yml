@@ -1,0 +1,99 @@
+name: Publish SQLitiLite
+
+on:
+  push:
+    branches: [release]
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: check
+        name: Check bump commit and version tag
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v$version"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+             [[ "$(git log -1 --format=%s)" == "bump version $version" ]] &&
+             [[ "$(git rev-parse -q --verify "refs/tags/$tag^{commit}")" == "$GITHUB_SHA" ]]; then
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping release. Expected bump version $version and tag $tag on $GITHUB_SHA."
+          fi
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-latest
+            extension: exe
+          - platform: linux
+            runner: ubuntu-latest
+            extension: tar.gz
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        if: matrix.platform == 'linux'
+        with:
+          python-version: '3.12'
+      - run: rustup default stable
+      - run: cargo test --locked
+      - name: Build and package
+        shell: pwsh
+        run: ./buildRelease.ps1 -Platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: target/dist/*/sqlitilite-${{ needs.detect.outputs.tag }}-${{ matrix.platform }}-x64.${{ matrix.extension }}
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [detect, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.detect.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify tag and publish both packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            exit 0
+          fi
+          git log -1 --format=%B | sed '1d; /^[[:space:]]*$/d' > notes.md
+          if [[ ! -s notes.md ]]; then echo '无更新内容' > notes.md; fi
+          cd "dist/${TAG#v}"
+          packages=("sqlitilite-$TAG-windows-x64.exe" "sqlitilite-$TAG-linux-x64.tar.gz")
+          for file in "${packages[@]}"; do
+            sha256sum "$file" > "$file.sha256"
+          done
+          sha256sum -c ./*.sha256
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file ../../notes.md \
+            "${packages[@]}" ./*.sha256
