@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "sqlitilite"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2588,6 +2588,7 @@ dependencies = [
  "same-file",
  "tempfile",
  "unicode-width",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

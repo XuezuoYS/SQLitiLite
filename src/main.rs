@@ -1,4 +1,5 @@
 #![allow(non_snake_case)]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod backup;
 mod csv;
 mod database;
@@ -32,6 +33,12 @@ fn main() -> Result<()> {
             ensure!(path.is_none(), "一次只能打开一个文件");
             path = Some(arg.into())
         }
+    }
+    #[cfg(windows)]
+    if terminal {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // 只连接已有终端。若已连接或没有父控制台，由 TUI 检查实际输入输出。
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
     let state = session::Session::withConfig(path, settings::path());
     if terminal {
