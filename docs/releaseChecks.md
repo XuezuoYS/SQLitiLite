@@ -1,4 +1,19 @@
-# SQLitiLite 0.6.0 发布核对记录
+# SQLitiLite 发布核对记录
+
+## 0.6.1 发布文件
+
+2026-12-20，使用 [buildRelease.ps1](../buildRelease.ps1) 连续构建两次。两个平台各自的 SHA-256 在两次构建中一致。以下两个文件放在同一个版本目录。
+
+| 相对路径 | 字节 | 运行检查 |
+| --- | ---: | --- |
+| `sqlitilite-v0.6.1-windows-x64.exe` | 9,406,976 | Windows GUI 和 ConPTY 终端打开样例库后正常退出 |
+| `sqlitilite-v0.6.1-linux-x64.tar.gz` | 4,973,530 | 在 QEMU 的 Linux 中解压到用户目录，终端显示样例数据，按 `q` 正常退出，随后成功卸载 |
+
+Linux 包只含 `sblitilite`，解压后权限为 0755，大小为 11,912,352 字节。解压文件与编译结果的 SHA-256 一致。
+
+两个平台的 62 项自动化测试均通过。本次未重复 Linux 图形桌面启动检查。下文记录上一个版本的完整验证环境。
+
+## 0.6.0 双平台验证
 
 2026-12-20，Windows 和 Linux x64。使用 Cargo.lock 锁定依赖，按 Release 配置构建。安装和操作见[使用说明](../README.md)。
 

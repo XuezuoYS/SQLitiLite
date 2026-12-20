@@ -2,7 +2,7 @@
 
 一个可执行文件，两种交互界面。用图形窗口或终端浏览、查询和编辑本地 SQLite 文件。每次打开文件都从只读模式开始。
 
-**0.6.0** · [下载后启动](#启动) · [第一次编辑](#第一次编辑) · [保存与备份](#保存与备份) · [使用限制](#当前边界) · [双平台验证](docs/releaseChecks.md)
+**0.6.1** · [下载后启动](#启动) · [第一次编辑](#第一次编辑) · [保存与备份](#保存与备份) · [使用限制](#当前边界) · [双平台验证](docs/releaseChecks.md)
 
 | 模式 | 可以做什么 |
 | --- | --- |
@@ -22,24 +22,30 @@
 
 ## 启动
 
-选择对应的 x64 压缩包，解压后只需运行其中的可执行文件，无需另装 SQLite。可在下载目录核对压缩包的 SHA-256，与随包发布的 `SHA256SUMS` 对照。
+两个平台都内置 SQLite。下载对应的 x64 文件即可。
 
-- Windows PowerShell 运行 `Get-FileHash .\sblitilite-0.6.0-windows-x64.zip`。
-- Linux 运行 `sha256sum sblitilite-0.6.0-linux-x64.tar.gz`，再用 `tar -xzf sblitilite-0.6.0-linux-x64.tar.gz` 解压。Linux 版面向 glibc 2.28 及以上环境。
+### Windows
 
 双击 Windows 版打开图形界面，可以拖入数据库文件。CMD 和 PowerShell 7 使用相同的启动选项。
 
 ```powershell
-.\sblitilite.exe --gui "D:\data\app.db"
-.\sblitilite.exe --tui "D:\data\app.db"
+.\sqlitilite-v0.6.1-windows-x64.exe --gui "D:\data\app.db"
+.\sqlitilite-v0.6.1-windows-x64.exe --tui "D:\data\app.db"
 ```
 
-Linux 桌面默认用 GUI。SSH 会话或没有显示服务的 Linux 默认用 TUI。使用 UTF-8 和支持中文的字体，推荐 100 列、28 行。最小可用尺寸为 48 列、16 行。窗口过小时暂停操作，放大后继续。
+### Linux
+
+Linux 版面向 glibc 2.28 及以上环境。压缩包内只有可执行文件 `sblitilite`。在下载目录运行以下命令，安装到当前用户目录，无需管理员权限。再次解压会覆盖同名文件。
 
 ```sh
-chmod +x ./sblitilite
-./sblitilite --tui ./app.db
+mkdir -p "$HOME/.local/bin"
+tar -xzf sqlitilite-v0.6.1-linux-x64.tar.gz -C "$HOME/.local/bin"
+"$HOME/.local/bin/sblitilite" --tui ./app.db
 ```
+
+如果 `~/.local/bin` 已在 `PATH` 中，可直接输入 `sblitilite`。这种安装方式不经过系统包管理器。卸载时删除 `~/.local/bin/sblitilite` 即可。
+
+Linux 桌面默认用 GUI。SSH 会话或没有显示服务的 Linux 默认用 TUI。使用 UTF-8 和支持中文的字体，推荐 100 列、28 行。最小可用尺寸为 48 列、16 行。窗口过小时暂停操作，放大后继续。
 
 省略路径也能启动。图形界面依赖 OpenGL 和系统字体，Linux 推荐安装 Noto Sans CJK。程序没有 SQL 命令行子命令。
 
@@ -227,4 +233,18 @@ cargo test --release --locked
 cargo clippy --release --locked --all-targets -- -D warnings
 ```
 
-原生构建输出在 `target/release/`。参考[技术栈](docs/techStack.md)、[安全模式操作清单](docs/safetyRules.md)、[编辑与保存](docs/editing.md)和[性能验收](docs/performanceAcceptance.md)。
+原生构建输出在 `target/release/`。
+
+### 构建发布文件
+
+在 Windows 上运行 PowerShell 脚本。构建 Linux 版还需安装 Rust 目标 `x86_64-unknown-linux-gnu`，并将 Zig、cargo-zigbuild 和 Python 3.9 以上版本的 `python` 加入 PATH。打包只用 Python 标准库。本次使用 Zig 0.14.1 和 cargo-zigbuild 0.25.0。
+
+```powershell
+.\buildRelease.ps1                    # 两个平台
+.\buildRelease.ps1 -Platform windows  # 仅 Windows
+.\buildRelease.ps1 -Platform linux    # 仅 Linux
+```
+
+脚本从 Cargo 读取版本号，把 `sqlitilite-v<版本号>-windows-x64.exe` 和 `sqlitilite-v<版本号>-linux-x64.tar.gz` 放在同一个 `target/dist/<版本号>/` 目录。脚本核对两个文件中的程序与编译结果一致，检查 Linux 执行权限，并打印发布文件的 SHA-256。
+
+参考[技术栈](docs/techStack.md)、[安全模式操作清单](docs/safetyRules.md)、[编辑与保存](docs/editing.md)和[性能验收](docs/performanceAcceptance.md)。
