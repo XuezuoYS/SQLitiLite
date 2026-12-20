@@ -5,6 +5,7 @@ use crate::{
 use Action::*;
 use eframe::egui::{Color32 as C, *};
 mod gridMenu;
+mod sqlEditor;
 const INK: C = C::from_rgb(27, 43, 57);
 const MUTED: C = C::from_rgb(92, 113, 130);
 const LINE: C = C::from_rgb(223, 230, 235);
@@ -222,6 +223,19 @@ impl Workspace {
             self.find.clear();
             return;
         }
+        if s.db.is_some() {
+            if key(Key::F6) || (ctrl && key(Key::L)) {
+                sqlEditor::open(ui, s);
+                if ctrl && key(Key::L) {
+                    sqlEditor::openRecent(ui);
+                }
+                return;
+            }
+            if key(Key::Escape) && sqlEditor::visible(s) {
+                sqlEditor::close(ui, s);
+                return;
+            }
+        }
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
@@ -263,7 +277,6 @@ impl Workspace {
                 (Key::N, Insert),
                 (Key::E, Duplicate),
                 (Key::B, Settings),
-                (Key::L, Recent),
                 (Key::R, BackupList),
                 (Key::D, Discard),
             ] {
@@ -286,7 +299,6 @@ impl Workspace {
             (Key::F3, Filter),
             (Key::F4, s.cellAction()),
             (Key::F5, Structure),
-            (Key::F6, Query),
             (Key::F7, Write),
             (Key::F8, Table),
             (Key::F9, Column),
@@ -589,7 +601,7 @@ impl Workspace {
             &s.view.table
         };
         heading(
-            &p.with_clip_rect(boxAt(l, 74., end - l - 310., 44.)),
+            &p.with_clip_rect(boxAt(l, 74., end - l - 330., 44.)),
             l,
             94.,
             title,
@@ -607,7 +619,14 @@ impl Workspace {
             ("新建表", Table),
             ("追加列", Column),
             ("索引", Index),
-            ("SQL 查询", Query),
+            (
+                if sqlEditor::visible(s) {
+                    "关闭编辑器"
+                } else {
+                    "SQL 查询"
+                },
+                Query,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -617,11 +636,23 @@ impl Workspace {
             }
             if button(
                 ui,
-                boxAt(end - 301. + i as f32 * 76., 79., 72., 32.),
+                boxAt(
+                    end - 321. + i as f32 * 76.,
+                    79.,
+                    if a == Query { 93. } else { 72. },
+                    32.,
+                ),
                 t,
                 false,
             ) {
-                s.ask(a)
+                if a != Query {
+                    s.ask(a);
+                } else if sqlEditor::visible(s) {
+                    sqlEditor::close(ui, s);
+                    return;
+                } else {
+                    sqlEditor::open(ui, s);
+                }
             }
         }
         for (i, t) in ["数据", "结构"].iter().enumerate() {
@@ -687,7 +718,7 @@ impl Workspace {
                 });
             },
         );
-        if s.objects.is_empty() && s.view.query.is_empty() && s.pending() == 0 {
+        if s.objects.is_empty() && !sqlEditor::visible(s) && s.pending() == 0 {
             let mid = pos2((l + end) / 2., (h + 120.) / 2.);
             centered(
                 &p,
@@ -729,9 +760,9 @@ impl Workspace {
             }
         }
         line(&p, l, 160., end, 160., LINE);
-        let gridTop = if !s.view.query.is_empty() {
-            let height = (h * 0.18).clamp(96., 186.);
-            queryEditor(ui, s, boxAt(l, 172., end - l, height));
+        let gridTop = if sqlEditor::visible(s) {
+            let height = (h * 0.22).clamp(123., 216.);
+            sqlEditor::show(ui, s, boxAt(l, 172., end - l, height));
             if s.job.is_some() {
                 return;
             }
@@ -1025,55 +1056,6 @@ fn pageSizePicker(ui: &mut Ui, size: &mut usize) {
         });
 }
 
-fn queryEditor(ui: &mut Ui, s: &mut Session, rect: Rect) {
-    let editor = rect.with_max_x(rect.right() - 130.);
-    fill(ui.painter(), editor, 6, SURFACE);
-    let mut child = ui.new_child(UiBuilder::new().max_rect(editor.shrink(6.)));
-    child.set_clip_rect(editor.shrink(2.));
-    let id = ui.scope_id().with("resultSql");
-    let runKey = s.form.is_none()
-        && ui.memory(|m| m.has_focus(id))
-        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-    let sql = s.queryDraft.get_or_insert_with(|| s.view.query.clone());
-    let response = ScrollArea::vertical()
-        .id_salt("resultEditor")
-        .auto_shrink([false, false])
-        .show(&mut child, |ui| {
-            let mut layouter = sqlLayout;
-            ui.add(
-                TextEdit::multiline(sql)
-                    .id(id)
-                    .code_editor()
-                    .layouter(&mut layouter)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(3)
-                    .background_color(SURFACE),
-            )
-        })
-        .inner;
-    border(
-        ui.painter(),
-        editor,
-        6,
-        if response.has_focus() { ACCENT } else { LINE },
-    );
-    let action = |i: f32| boxAt(editor.right() + 10., rect.top() + i * 33., 120., 29.);
-    if button(ui, action(0.), "运行 Ctrl+Enter", true) || runKey {
-        s.runDraft();
-    } else if button(ui, action(1.), "格式化 SQL", false)
-        || (response.has_focus() && ui.input(|i| i.key_pressed(Key::F4)))
-    {
-        s.run(|a| {
-            a.queryDraft = Some(crate::sql::formatSql(
-                a.queryDraft.as_deref().unwrap_or_default(),
-            )?);
-            Ok(())
-        });
-    } else if button(ui, action(2.), "查看单元格", false) {
-        s.ask(Inspect);
-    }
-}
-
 fn sqlLayout(ui: &Ui, buffer: &dyn TextBuffer, width: f32) -> std::sync::Arc<Galley> {
     use crate::sql::Tone::*;
     let mut job = text::LayoutJob::default();
@@ -1167,8 +1149,6 @@ fn dialog(ctx: &Context, s: &mut Session) {
         })
         });
     let mut submit = false;
-    let mut recent =
-        f.action == Query && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L));
     let mut cancel = false;
     let result = Modal::new(Id::unique(("form", f.action as u8)))
         .frame(Frame::new().fill(WHITE).inner_margin(24).corner_radius(12))
@@ -1397,53 +1377,16 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                 .margin(if sql { 10 } else { 7 })
                                 .desired_width(width - 20.)
                                 .show(ui);
-                            let res = output.response;
-                            if sql
-                                && res.changed()
-                                && !keyboardSubmit
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                                && let Some(range) = output.cursor_range
-                            {
-                                let mut cursor = range.primary;
-                                let pos = v
-                                    .char_indices()
-                                    .nth(cursor.index.into())
-                                    .map_or(v.len(), |(i, _)| i);
-                                if let Some(before) = v[..pos].strip_suffix('\n') {
-                                    let indent = crate::sql::indent(before);
-                                    cursor.index += indent.chars().count();
-                                    v.insert_str(pos, &indent);
-                                    output
-                                        .state
-                                        .cursor
-                                        .set_char_range(Some(text::CCursorRange::one(cursor)));
-                                    output.state.clone().store(ui.ctx(), res.id);
-                                }
-                            }
                             if f.initial && i == 0 {
-                                res.request_focus()
+                                output.response.request_focus()
                             }
-                            if sql && let Some(range)=output.cursor_range && range.is_empty(){
-                                let mut cursor=range.primary;
-                                let pos=v.char_indices().nth(cursor.index.into()).map_or(v.len(),|(i,_)|i);
-                                let (len,items)=crate::sql::suggestions(&v[..pos],&s.objects,&s.grid.columns);
-                                if !items.is_empty(){
-                                    ui.horizontal_wrapped(|ui|{
-                                        ui.label(RichText::new("F3 补全").color(MUTED));
-                                        for (idx,item) in items.iter().enumerate(){
-                                            if ui.button(RichText::new(item).color(ACCENT)).clicked() || (idx==0 && ui.input(|i|i.key_pressed(Key::F3))){
-                                                cursor.index=v[..pos-len].chars().count().into();
-                                                cursor.index+=item.chars().count();
-                                                v.replace_range(pos-len..pos,item);
-                                                output.state.cursor.set_char_range(Some(text::CCursorRange::one(cursor)));
-                                                output.state.clone().store(ui.ctx(),res.id);
-                                                res.request_focus();
-                                                break;
-                                            }
-                                        }
-                                    });
-                                }
+                            if sql && !keyboardSubmit {
+                                sqlEditor::indent(ui, v, &mut output);
+                                ui.horizontal_wrapped(|ui| {
+                                    sqlEditor::suggest(ui, v, &mut output, &s.objects, &s.grid.columns);
+                                });
                             }
+                            let res = &output.response;
                             if sql || f.action == Insert {
                                 border(
                                     ui.painter(),
@@ -1453,17 +1396,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                 );
                             }
                             if sql && (ui.button("格式化 SQL    F4").clicked() || ui.input(|i| i.key_pressed(Key::F4))){
-                                match crate::sql::formatSql(v){
-                                    Ok(text)=>{
-                                        *v=text;
-                                        let cursor=text::CCursor::new(v.chars().count());
-                                        output.state.cursor.set_char_range(Some(text::CCursorRange::one(cursor)));
-                                        output.state.clone().store(ui.ctx(),res.id);
-                                        res.request_focus();
-                                        s.error.clear();
-                                    }
-                                    Err(e)=>s.error=e.to_string(),
-                                }
+                                sqlEditor::format(ui, v, &mut output, &mut s.error);
                             }
                             if sql || f.action==Paste {
                                 ui.label(
@@ -1525,15 +1458,10 @@ fn dialog(ctx: &Context, s: &mut Session) {
                 cancel = !f.closeOnly() && ui
                     .add_sized([84., 36.], Button::new(RichText::new("取消").size(15.)))
                     .clicked();
-                if f.action == Query {
-                    recent |= ui.add_sized([120., 36.], Button::new("最近查询")).clicked();
-                }
             });
         });
     if cancel || result.should_close() {
         s.cancel()
-    } else if recent {
-        s.ask(Recent)
     } else if submit || keyboardSubmit {
         s.submitInteractive()
     }
@@ -1804,7 +1732,7 @@ mod tests {
         assert_eq!(app.s.grid.columns[1].name, "clientId");
     }
     #[test]
-    fn pinnedQuery() {
+    fn inlineQuery() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
         rusqlite::Connection::open(&path)
@@ -1818,10 +1746,12 @@ mod tests {
         };
         let ctx = Context::default();
         fonts(&ctx);
-        app.s.ask(Query);
-        app.s.submit();
         frame(&ctx, &mut app, vec![]);
-        assert_eq!(app.s.queryDraft.as_deref(), Some(app.s.view.query.as_str()));
+        let toggle = pos2(1080., 95.);
+        click(&ctx, &mut app, toggle);
+        assert!(app.s.form.is_none());
+        assert_eq!(app.s.queryDraft, Some(app.s.defaultQuery()));
+        assert!(app.s.view.query.is_empty());
         app.s.queryDraft = Some("SELECT 42".into());
         click(&ctx, &mut app, pos2(1070., 185.));
         assert_eq!(app.s.view.query, "SELECT 42");
@@ -1837,6 +1767,25 @@ mod tests {
         assert!(app.s.form.is_none());
         assert_eq!(app.s.view.query, "SELECT 43");
         assert_eq!(app.s.queryDraft.as_deref(), Some("SELECT FROM"));
+        click(&ctx, &mut app, toggle);
+        assert!(app.s.queryDraft.is_none());
+        assert!(app.s.view.query.is_empty());
+        assert_eq!(app.s.grid.rows.len(), 2);
+        click(&ctx, &mut app, toggle);
+        assert_eq!(app.s.queryDraft, Some(app.s.defaultQuery()));
+        key(&ctx, &mut app, Key::L, Modifiers::COMMAND);
+        assert!(Popup::is_any_open(&ctx));
+        assert!(app.s.form.is_none());
+        key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+        assert!(!Popup::is_any_open(&ctx));
+        assert!(app.s.queryDraft.is_some());
+        key(&ctx, &mut app, Key::F6, Modifiers::NONE);
+        key(&ctx, &mut app, Key::A, Modifiers::COMMAND);
+        frame(&ctx, &mut app, vec![Event::Text("SEL".into())]);
+        key(&ctx, &mut app, Key::F3, Modifiers::NONE);
+        assert_eq!(app.s.queryDraft.as_deref(), Some("SELECT"));
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.s.queryDraft.as_deref(), Some("SELECT\n    "));
     }
     #[test]
     fn guiSqlAndFilter() {
@@ -1862,8 +1811,12 @@ mod tests {
         assert_eq!(app.s.grid.rows.len(), 1);
         key(&ctx, &mut app, Key::F6, Modifiers::NONE);
         key(&ctx, &mut app, Key::F4, Modifiers::NONE);
-        assert!(app.s.form.as_ref().unwrap().fields[0].1.contains("\nFROM"));
+        assert!(app.s.form.is_none());
+        assert!(app.s.queryDraft.as_ref().unwrap().contains("\nFROM"));
         key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.s.grid.rows.len(), 2);
+        assert!(app.s.queryDraft.is_none());
+        assert!(app.s.view.condition.is_empty());
         key(&ctx, &mut app, Key::A, Modifiers::COMMAND);
         assert_eq!(app.s.form.as_ref().unwrap().action, CsvTable);
     }

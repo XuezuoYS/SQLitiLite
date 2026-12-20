@@ -192,7 +192,7 @@ pub struct Session {
     pub backups: usize,
     pub quit: bool,
     config: Option<PathBuf>,
-    recent: Vec<String>,
+    pub recent: Vec<String>,
     draft: Option<Form>,
     pub revision: u64,
 }
@@ -376,7 +376,9 @@ impl Session {
         self.load(self.view.clone())
     }
     fn load(&mut self, v: View) -> Result<()> {
-        self.loadPage(v, None, None)
+        self.loadPage(v, None, None)?;
+        self.queryDraft = None;
+        Ok(())
     }
     fn loadPage(
         &mut self,
@@ -395,9 +397,6 @@ impl Session {
                 grid = db.read(&v, None, Some(grid.total))?;
             }
         }
-        if v.query.is_empty() || v.query != self.view.query {
-            self.queryDraft = None;
-        }
         self.view = v;
         self.anchor = None;
         self.grid = grid;
@@ -413,6 +412,13 @@ impl Session {
             table,
             ..Default::default()
         })
+    }
+    pub fn defaultQuery(&self) -> String {
+        if self.view.table.is_empty() {
+            "SELECT name, type FROM sqlite_schema".into()
+        } else {
+            format!("SELECT * FROM {}", quote(&self.view.table))
+        }
     }
     pub fn tab(&mut self, schema: bool) -> Result<()> {
         self.load(View {
@@ -874,10 +880,8 @@ impl Session {
                     sql.clone()
                 } else if let Some(sql) = self.recent.first() {
                     sql.clone()
-                } else if self.view.table.is_empty() {
-                    "SELECT name, type FROM sqlite_schema".into()
                 } else {
-                    format!("SELECT * FROM {}", quote(&self.view.table))
+                    self.defaultQuery()
                 },
             ),
             Write => {
@@ -1336,10 +1340,10 @@ impl Session {
                 } else if f.action == Plan {
                     v.query = format!("EXPLAIN QUERY PLAN {}", f.value(0))
                 } else {
+                    ensure!(!f.value(0).trim().is_empty(), "请输入查询语句");
                     v.query = f.value(0).into();
                 }
                 self.load(v)?;
-                self.queryDraft = None;
                 if f.action == Query && self.view.query.len() <= 64 * 1024 {
                     self.recent.retain(|q| q != &self.view.query);
                     self.recent.insert(0, self.view.query.clone());
