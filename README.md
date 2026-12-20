@@ -26,12 +26,20 @@
 
 ### Windows
 
-双击 Windows 版直接打开图形界面，可以拖入数据库文件。使用 TUI 时，让命令行等待程序退出，避免它和 TUI 同时接收键盘输入。
+双击 Windows 版打开图形界面，可以拖入数据库文件。启动时可能短暂闪过控制台窗口。
+
+用当前源码构建的 Windows 版，在 PowerShell 7 和 CMD 中都可以直接运行。以下命令在程序所在目录执行。
+
+```powershell
+.\sqlitilite-v0.6.2-windows-x64.exe --gui "D:\data\app.db"
+.\sqlitilite-v0.6.2-windows-x64.exe --tui "D:\data\app.db"
+```
+
+如果旧版启动 TUI 后又出现命令提示符，请改用下面的命令，让命令行等待程序退出。
 
 PowerShell 7
 
 ```powershell
-.\sqlitilite-v0.6.1-windows-x64.exe --gui "D:\data\app.db"
 Start-Process .\sqlitilite-v0.6.1-windows-x64.exe -NoNewWindow -Wait -ArgumentList '--tui "D:\data\app.db"'
 ```
 

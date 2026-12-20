@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod backup;
 mod csv;
 mod database;
@@ -35,10 +34,9 @@ fn main() -> Result<()> {
         }
     }
     #[cfg(windows)]
-    if terminal {
-        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        // 只连接已有终端。若已连接或没有父控制台，由 TUI 检查实际输入输出。
-        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    if !terminal {
+        // 保留默认控制台子系统，让 PowerShell 等待 TUI 退出。只有 GUI 需要脱离控制台。
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     }
     let state = session::Session::withConfig(path, settings::path());
     if terminal {
