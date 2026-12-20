@@ -4,6 +4,7 @@ use crate::{
     terminalInput::{Pending, navigation, workspaceKey},
 };
 use Action::*;
+mod sqlPanel;
 use anyhow::{Result, ensure};
 use crossterm::event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M};
 use ratatui::{
@@ -196,7 +197,8 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     }
     let l = sideW + 2;
     let width = w - l - 2;
-    if s.db.is_none() || (s.objects.is_empty() && s.view.query.is_empty() && s.pending() == 0) {
+    let panel = sqlPanel::visible(s);
+    if s.db.is_none() || (s.objects.is_empty() && !panel && s.pending() == 0) {
         let y = h / 2;
         let card = width.min(54);
         f.render_widget(
@@ -275,13 +277,20 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             &page,
             style(DIM, BG),
         );
-        paint(f, Rect::new(l, 6, width, 1), BAR);
-        label(f, l + 1, 6, 5, "#", style(DIM, BAR));
-        let rows = (h - 12) as usize;
+        let header = if panel {
+            let height = ((h - 10) / 3).clamp(2, 10);
+            sqlPanel::draw(f, s, Rect::new(l, 5, width, height), cursor);
+            6 + height
+        } else {
+            6
+        };
+        paint(f, Rect::new(l, header, width, 1), BAR);
+        label(f, l + 1, header, 5, "#", style(DIM, BAR));
+        let rows = (h - header - 6) as usize;
         let mono = palette() == Palette::Mono;
         let first = s.row.saturating_sub(rows - 1);
         for (n, _) in s.grid.rows.iter().skip(first).take(rows).enumerate() {
-            let y = 7 + n as u16;
+            let y = header + 1 + n as u16;
             let bg = if first + n == s.row { ACTIVE } else { BG };
             paint(f, Rect::new(l, y, width, 1), bg);
             label(
@@ -350,13 +359,13 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             label(
                 f,
                 x + 1,
-                6,
+                header,
                 size - 1,
                 &format!("{}{order}", c.name),
                 style(if active { MINT } else { LIGHT }, BAR).bold(),
             );
             for (n, r) in s.grid.rows.iter().skip(first).take(rows).enumerate() {
-                let y = 7 + n as u16;
+                let y = header + 1 + n as u16;
                 let (fg, bg) = if first + n == s.row && active {
                     (BG, MINT)
                 } else if s.anchor.is_some() && s.selected(first + n, j) {
@@ -385,13 +394,13 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             x += size;
         }
         if start > 0 {
-            label(f, l + 5, 6, 1, "<", style(MINT, BAR))
+            label(f, l + 5, header, 1, "<", style(MINT, BAR))
         }
         if last < s.grid.columns.len() {
-            label(f, w - 2, 6, 1, ">", style(MINT, BAR))
+            label(f, w - 2, header, 1, ">", style(MINT, BAR))
         }
         if s.grid.rows.is_empty() {
-            label(f, l + 2, 8, width, "暂无数据", style(DIM, BG))
+            label(f, l + 2, header + 1, width - 2, "暂无数据", style(DIM, BG))
         }
         if let Some(row) = s.grid.rows.get(s.row) {
             let c = &s.grid.columns[s.col];
@@ -432,6 +441,8 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     );
     let msg = if !s.error.is_empty() {
         &s.error
+    } else if s.form.as_ref().is_some_and(|form| form.action == Query) {
+        "单条只读查询    ^U 清空    PgUp/PgDn 翻页"
     } else if s.anchor.is_some() && s.mode() != Mode::Read {
         &range
     } else if !s.message.is_empty() {
@@ -457,7 +468,9 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         style(if s.error.is_empty() { DIM } else { WARN }, BG),
     );
     paint(f, Rect::new(0, h - 2, w, 2), BAR);
-    if w < 90 && s.db.is_some() {
+    if panel {
+        sqlPanel::footer(f, s, w, h);
+    } else if w < 90 && s.db.is_some() {
         keys(
             f,
             Rect::new(0, h - 2, w, 1),
@@ -543,6 +556,9 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         );
     }
     if let Some(form) = &s.form {
+        if matches!(form.action, Query | Recent) {
+            return;
+        }
         let mw = (w - if w < 60 { 2 } else { 6 }).min(if form.sql() { 100 } else { 78 });
         let mh = (h - 2).min(match form.action {
             Settings => 15,
@@ -907,26 +923,17 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     }
 }
 
-fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
+fn drawSql(f: &mut Frame, value: &str, r: Rect, cursor: Option<usize>) -> (usize, usize) {
     use crate::sql::Tone;
-    let form = s.form.as_ref().unwrap();
-    let value = &form.fields[0].1;
+    let focused = cursor.is_some();
+    let cursor = cursor.unwrap_or(0);
+    let (x, y, width, height) = (r.x, r.y, r.width, r.height);
     let cursor = value.floor_char_boundary(cursor.min(value.len()));
     let prefix = &value[..cursor];
     let active = prefix.matches('\n').count();
     let col = clean(prefix.rsplit('\n').next().unwrap_or_default()).width();
-    let x = r.x + 2;
-    let width = r.width - 4;
-    let y = r.y + 5;
-    let height = r.height - 10;
     let start = (active + 1).saturating_sub(height as usize);
     let left = col.saturating_sub((width - 8) as usize);
-    f.render_widget(
-        Paragraph::new(form.note.as_str())
-            .wrap(Wrap { trim: false })
-            .style(style(DIM, BAR)),
-        Rect::new(x, r.y + 2, width, 2),
-    );
     paint(f, Rect::new(x, y, width, height), BG);
     let mut rows = vec![Vec::new(); height as usize];
     let mut row = 0;
@@ -944,7 +951,7 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
                 row += 1;
             }
             if (start..start + height as usize).contains(&row) {
-                let bg = if row == active { ACTIVE } else { BG };
+                let bg = if focused && row == active { ACTIVE } else { BG };
                 rows[row - start].push(Span::styled(clean(line), style(color, bg)));
             }
         }
@@ -955,14 +962,14 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
             break;
         }
         let pos = y + index as u16;
-        let bg = if n == active { ACTIVE } else { BG };
+        let bg = if focused && n == active { ACTIVE } else { BG };
         label(
             f,
             x,
             pos,
             5,
             &format!("{:>4}", n + 1),
-            style(if n == active { MINT } else { DIM }, bg),
+            style(if focused && n == active { MINT } else { DIM }, bg),
         );
         f.render_widget(
             Paragraph::new(Line::from(spans))
@@ -971,7 +978,27 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
             Rect::new(x + 6, pos, width - 6, 1),
         );
     }
-    f.set_cursor_position((x + 6 + (col - left) as u16, y + (active - start) as u16));
+    if focused {
+        f.set_cursor_position((x + 6 + (col - left) as u16, y + (active - start) as u16));
+    }
+    (active, col)
+}
+
+fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
+    let form = s.form.as_ref().unwrap();
+    let value = &form.fields[0].1;
+    let x = r.x + 2;
+    let width = r.width - 4;
+    let y = r.y + 5;
+    let height = r.height - 10;
+    f.render_widget(
+        Paragraph::new(form.note.as_str())
+            .wrap(Wrap { trim: false })
+            .style(style(DIM, BAR)),
+        Rect::new(x, r.y + 2, width, 2),
+    );
+    let (active, col) = drawSql(f, value, Rect::new(x, y, width, height), Some(cursor));
+    let prefix = &value[..value.floor_char_boundary(cursor.min(value.len()))];
     if s.error.is_empty() {
         if form.sql() {
             let (_, items) = crate::sql::suggestions(prefix, &s.objects, &s.grid.columns);
@@ -1040,6 +1067,9 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
 }
 
 fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize) {
+    if sqlPanel::input(s, k) {
+        return;
+    }
     let form = s.form.as_mut().unwrap();
     if k.modifiers.contains(M::CONTROL) {
         k.code = match k.code {
@@ -1056,7 +1086,7 @@ fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize) {
             other => other,
         }
     }
-    if form.action == BackupList {
+    if matches!(form.action, BackupList | Recent) {
         let selected = form.fields[0].1.parse::<usize>().unwrap_or(1);
         let n = form.choices.len();
         let next = match k.code {
@@ -1268,7 +1298,13 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         match k.code {
             K::Char('o') => s.ask(Open),
             K::Char('k') => s.ask(Create),
-            K::Char('l') => s.ask(Recent),
+            K::Char('l') => {
+                *side = false;
+                sqlPanel::edit(s);
+                if s.form.is_some() {
+                    s.ask(Recent);
+                }
+            }
             K::Char('q') => s.requestQuit(),
             K::Char('c') => s.run(Session::copyCells),
             K::Char('v') => s.ask(Paste),
@@ -1295,7 +1331,12 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         s.extendSelection(k.modifiers.contains(M::SHIFT));
     }
     match k.code {
+        K::Esc if s.anchor.is_none() && sqlPanel::visible(s) => sqlPanel::close(s),
         K::Esc => s.anchor = None,
+        _ if sqlPanel::backTab(k) && sqlPanel::visible(s) => {
+            *side = false;
+            sqlPanel::edit(s);
+        }
         K::Char('z') if s.db.is_some() => {
             s.browse(|a| a.resizePage(nextSize(a.view.size())));
         }
@@ -1309,7 +1350,14 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         K::F(3) | K::Char('/') => s.ask(Filter),
         K::F(4) => s.ask(s.cellAction()),
         K::F(5) => s.ask(Structure),
-        K::F(6) => s.ask(Query),
+        K::F(6) if k.kind == KeyEventKind::Press => {
+            *side = false;
+            if sqlPanel::visible(s) {
+                sqlPanel::close(s);
+            } else {
+                sqlPanel::edit(s);
+            }
+        }
         K::F(7) => s.ask(Write),
         K::F(8) => s.ask(Table),
         K::F(9) => s.ask(Column),
@@ -1452,8 +1500,11 @@ pub fn run(mut s: Session) -> Result<()> {
             batch = 0;
             if let Event::Paste(text) = event {
                 if let Some(form) = s.form.as_mut() {
-                    if form.action == BackupList {
+                    if matches!(form.action, BackupList | Recent) {
                         continue;
+                    }
+                    if form.action == Query {
+                        s.error.clear();
                     }
                     let text = if form.sql() {
                         text.replace("\r\n", "\n").replace('\r', "\n")
@@ -1500,6 +1551,89 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     #[test]
+    fn inlineQueryWorkflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY);
+             WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<52)
+             INSERT INTO items SELECT i FROM nums;",
+            )
+            .unwrap();
+        let mut s = Session::new(Some(path));
+        let mut cursor = 0;
+        let mut side = true;
+        let mut press = |s: &mut Session, code, modifiers| {
+            let k = KeyEvent::new(code, modifiers);
+            if let Some(form) = &mut s.form {
+                if form.initial {
+                    cursor = form.fields[0].1.len();
+                    form.initial = false;
+                }
+                input(s, k, &mut cursor);
+            } else {
+                handle(s, workspaceKey(k), &mut side);
+            }
+            while s.poll() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        press(&mut s, K::Char('6'), M::NONE);
+        assert_eq!(s.form.as_ref().unwrap().fields[0].1, s.defaultQuery());
+        press(&mut s, K::Char('u'), M::CONTROL);
+        for ch in "SELECT id AS result FROM items".chars() {
+            press(&mut s, K::Char(ch), M::NONE);
+        }
+        press(&mut s, K::Enter, M::NONE);
+        assert!(s.form.is_none() && sqlPanel::visible(&s), "{}", s.error);
+        assert_eq!(s.grid.columns[0].name, "result");
+        for (w, h) in [(48, 16), (80, 24), (120, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(f, &s, false, 0)).unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                screen.contains("SELECT id AS result")
+                    && screen.contains("result FROM items")
+                    && screen.matches("result").count() >= 2,
+                "{screen}"
+            );
+        }
+        press(&mut s, K::BackTab, M::SHIFT);
+        press(&mut s, K::Char('!'), M::NONE);
+        press(&mut s, K::Enter, M::NONE);
+        assert!(!s.error.is_empty());
+        assert_eq!(s.grid.columns[0].name, "result");
+        press(&mut s, K::Char('l'), M::CONTROL);
+        assert_eq!(s.form.as_ref().unwrap().action, Recent);
+        press(&mut s, K::Esc, M::NONE);
+        assert!(s.form.as_ref().unwrap().fields[0].1.ends_with('!'));
+        press(&mut s, K::BackTab, M::SHIFT);
+        press(&mut s, K::PageDown, M::NONE);
+        assert_eq!(s.view.page, 1);
+        assert!(s.queryDraft.as_ref().unwrap().ends_with('!'));
+        press(&mut s, K::Char('l'), M::CONTROL);
+        press(&mut s, K::Enter, M::NONE);
+        assert_eq!(s.form.as_ref().unwrap().fields[0].1, s.view.query);
+        assert_eq!(s.view.page, 1);
+        press(&mut s, K::F(6), M::NONE);
+        assert!(!sqlPanel::visible(&s));
+        assert_eq!(s.view.page, 0);
+        assert_eq!(s.grid.columns[0].name, "id");
+        press(&mut s, K::F(6), M::NONE);
+        assert_eq!(s.form.as_ref().unwrap().fields[0].1, s.defaultQuery());
+        press(&mut s, K::Esc, M::NONE);
+        assert!(!sqlPanel::visible(&s));
+    }
+
+    #[test]
     fn remoteEditorKeys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
@@ -1543,7 +1677,7 @@ mod tests {
         let symbols: String = buf.content.iter().map(|c| c.symbol()).collect();
         let symbols = symbols.replace(' ', "");
         assert!(
-            symbols.contains("格式化") && symbols.contains("取消"),
+            symbols.contains("格式化") && symbols.contains("关闭"),
             "{symbols}"
         );
     }
