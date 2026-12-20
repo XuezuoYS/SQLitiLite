@@ -54,6 +54,7 @@ fn abruptExit() {
             .args(["--exact", "tests::abruptExit", "--nocapture"])
             .env("SBL_TEST_CRASH_PHASE", phase)
             .env("SBL_TEST_CRASH_DB", &path)
+            .env("SBL_TEST_CONFIG", crate::backup::testConfig())
             .output()
             .unwrap();
         assert_eq!(
@@ -224,7 +225,7 @@ fn protectExistingTargetsAndSession() {
     assert!(!s.error.is_empty());
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     assert_eq!(s.view.table, "items");
-    for suffix in ["-wal", "-shm", "-journal", ".bak9", ".sbl-backups"] {
+    for suffix in ["-wal", "-shm", "-journal", ".bak9", ".sbl-pending"] {
         let name = format!("other{suffix}.db");
         std::fs::write(dir.path().join(format!("{name}{suffix}")), b"old").unwrap();
         s.cancel();
@@ -358,12 +359,15 @@ fn settingsNeverWriteDatabaseFiles() {
     };
     let set = |s: &mut Session, n: usize| {
         let before = snapshot();
+        let manifest = crate::backup::manifestPath(&path).unwrap();
+        let record = std::fs::read(&manifest).ok();
         let pending = s.pending();
         s.ask(Settings);
         s.form.as_mut().unwrap().fields[0].1 = n.to_string();
         s.submit();
         ok(s);
         assert_eq!(snapshot(), before);
+        assert_eq!(std::fs::read(manifest).ok(), record);
         assert_eq!(s.pending(), pending);
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
@@ -380,7 +384,7 @@ fn settingsNeverWriteDatabaseFiles() {
     check(&mut s);
     s.submit();
     ok(&s);
-    assert_eq!(snapshot().len(), 3);
+    assert_eq!(snapshot().len(), 2);
     edit(&mut s, "pending");
     set(&mut s, 6);
     assert_eq!(display(&s.grid.rows[0][1]), "pending");
@@ -921,6 +925,31 @@ fn rejectDoesNotDiscardEarlierEdits() {
     assert_eq!(read(&d, "test.db"), "second");
     assert_eq!(read(&d, "test.db.bak1"), "old")
 }
+#[test]
+fn ignoreLegacyBackupManifest() {
+    let (dir, mut s) = fixture();
+    let path = dir.path().join("test.db");
+    let legacy = dir.path().join("test.db.sbl-backups");
+    let manifest = crate::backup::manifestPath(&path).unwrap();
+    safe(&mut s);
+    edit(&mut s, "first");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert!(!legacy.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert!(manifest.exists());
+    std::fs::write(&legacy, b"ignored").unwrap();
+    assert!(!crate::backup::browse(&path).unwrap()[0].1.is_empty());
+    edit(&mut s, "second");
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"ignored");
+    assert_eq!(read(&dir, "test.db.bak2"), "old");
+    assert_eq!(crate::backup::browse(&path).unwrap().len(), 2);
+}
+
 #[test]
 fn editedBackupBlocksSave() {
     let (d, mut s) = fixture();

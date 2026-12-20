@@ -208,13 +208,13 @@ SSH 下默认使用基础色。终端支持真彩色时，可在远端设置 `CO
 
 `Ctrl+B` 设置全局备份代数，默认 3 代，可选 1 至 9 代。同一用户的 GUI、TUI 和所有数据库共用这一项设置。确认后立即保存。减少代数不会立即删除文件，各库在下次备份时才会轮换。单代用 `app.db.bak`，多代用 `app.db.bak1` 至 `app.db.bakN`，数字越小越新。备份是可独立只读打开的 SQLite 数据库。
 
-首次保存设置时会创建用户配置文件。Windows 位于 `%APPDATA%\SQLitiLite\settings.ini`，Linux 位于 `$XDG_CONFIG_HOME/SQLitiLite/settings.ini`，未设置该变量时使用 `~/.config/SQLitiLite/settings.ini`。旧版各库的备份清单继续用于核验文件，不再决定保留代数。
+首次保存设置时会创建用户配置文件。Windows 位于 `%APPDATA%\SQLitiLite\settings.ini`，Linux 位于 `$XDG_CONFIG_HOME/SQLitiLite/settings.ini`，未设置该变量时使用 `~/.config/SQLitiLite/settings.ini`。
 
 ## 保存与备份
 
 **先备份原库，再写入修改。原库已提交的数据优先于本次修改。** 两次确认后，程序先锁定写入、备份并校验原库，备份就位后才在事务中执行修改。备份失败就停止，未提交的修改可能因断电丢失。重启不会自动重放修改。
 
-同目录的 `.sbl-backups` 记录本程序创建的备份及校验值，请和备份一起保留。备份缺失、校验失败、同名文件冲突或检测到其他程序已提交修改时会停止保存。
+备份文件仍放在原库旁边。备份顺序和校验值保存在用户配置目录的 `backupManifests` 子目录中。备份缺失、校验失败、同名文件冲突或检测到其他程序已提交修改时会停止保存。
 
 断电后若看到 `.sbl-pending`，请保留整个数据库目录，暂停保存及手工还原。不要直接删除日志、覆盖原库或重复提交。详见[中断后的处理](docs/editing.md#中断后的处理)。
 

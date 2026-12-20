@@ -54,7 +54,7 @@ pub fn newTarget(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().context("请填写新文件名")?;
     let lower = name.to_string_lossy().to_ascii_lowercase();
     ensure!(
-        !["-wal", "-journal", "-shm", ".sbl-pending", ".sbl-backups"]
+        !["-wal", "-journal", "-shm", ".sbl-pending"]
             .iter()
             .any(|s| lower.ends_with(s))
             && !isBackup(path),
@@ -96,7 +96,7 @@ pub fn newTarget(path: &Path) -> Result<PathBuf> {
     ensure!(dir.is_dir(), "父路径不是目录");
     let target = dir.join(name);
     ensure!(vacant(&target)?, "文件已存在，请选择其他名称");
-    for ext in ["-wal", "-shm", "-journal", ".sbl-backups", ".sbl-pending"] {
+    for ext in ["-wal", "-shm", "-journal", ".sbl-pending"] {
         ensure!(
             vacant(&suffix(&target, ext))?,
             "发现同名数据库的日志或备份 {ext}，请换一个名称"
@@ -130,17 +130,44 @@ pub struct Inventory {
     pub count: Option<usize>,
     pub slots: Vec<(PathBuf, String)>,
 }
+
+#[cfg(test)]
+pub fn testConfig() -> PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    std::env::var_os("SBL_TEST_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| DIR.with(|dir| dir.path().to_owned()))
+}
+
+pub(crate) fn manifestPath(path: &Path) -> Result<PathBuf> {
+    #[cfg(test)]
+    let root = testConfig();
+    #[cfg(not(test))]
+    let root = crate::settings::path()
+        .context("无法定位备份清单目录")?
+        .with_file_name("backupManifests");
+    let key = blake3::hash(path.canonicalize()?.as_os_str().as_encoded_bytes());
+    Ok(root.join(format!("{key}.txt")))
+}
+
+fn readManifest(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_file(), "备份记录异常");
+    ensure!(meta.len() <= 1024, "备份记录过长");
+    Ok(fs::read_to_string(path)?)
+}
+
 pub fn inventory(path: &Path) -> Result<Inventory> {
     ensure!(
         vacant(&suffix(path, ".sbl-pending"))?,
         "备份轮换尚未完成，请保留原库、备份、清单和 .sbl-pending，核对后再操作"
     );
-    let manifest = suffix(path, ".sbl-backups");
+    let manifest = manifestPath(path)?;
     let mut result = Inventory::default();
     if !vacant(&manifest)? {
-        ensure!(fs::symlink_metadata(&manifest)?.is_file(), "备份记录异常");
-        ensure!(manifest.metadata()?.len() <= 1024, "备份记录过长");
-        let raw = fs::read_to_string(&manifest)?;
+        let raw = readManifest(&manifest)?;
         let mut lines = raw.lines();
         ensure!(lines.next() == Some("sqlitilite v1"), "备份记录冲突");
         let hashes: Vec<_> = lines.collect();
@@ -187,7 +214,8 @@ fn publish(source: &Path, target: &Path, hash: &str) -> Result<()> {
 pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
     ensure!((1..=9).contains(&count), "备份代数应为 1 到 9");
     let dir = path.parent().context("无法定位数据库目录")?;
-    let manifest = suffix(path, ".sbl-backups");
+    let manifest = manifestPath(path)?;
+    let manifestDir = manifest.parent().context("无效的备份清单目录")?;
     let inventory = inventory(path)?;
     let old = inventory.slots;
     for (p, hash) in &old {
@@ -208,6 +236,7 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
             ensure!(vacant(&suffix(p, ext))?, "备份有活动日志，请先关闭它");
         }
     }
+    fs::create_dir_all(manifestDir).context("无法创建备份清单目录")?;
     let tmp = NamedTempFile::new_in(dir)?;
     {
         let mut out = Connection::open(tmp.path())?;
@@ -223,7 +252,7 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
     {
         return syncDirectory(dir);
     }
-    let mut record = NamedTempFile::new_in(dir)?;
+    let mut record = NamedTempFile::new_in(manifestDir)?;
     writeln!(record, "sqlitilite v1\n{hash}")?;
     for i in 0..count - 1 {
         writeln!(record, "{}", old.get(i).map_or("-", |e| e.1.as_str()))?
@@ -261,6 +290,7 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
     } else {
         record.persist_noclobber(&manifest)?.sync_all()?;
     }
+    syncDirectory(manifestDir)?;
     syncDirectory(dir)?;
     ensure!(digest(&slots[0])? == hash, "最终备份校验不符，已停止保存");
     for p in retired {
