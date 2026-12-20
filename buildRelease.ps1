@@ -19,15 +19,16 @@ param(
         $tools = Join-Path $targetDirectory "buildTools/zig-$zigVersion-zigbuild-$zigbuildVersion"
         $bin = Join-Path $tools 'bin'
         $zig = Join-Path $tools 'ziglang'
-        if (!(Test-Path -LiteralPath "$bin/cargo-zigbuild.exe") -or
-            !(Test-Path -LiteralPath "$zig/zig.exe")) {
+        $suffix = if ([IO.Path]::DirectorySeparatorChar -eq '\') { '.exe' } else { '' }
+        if (!(Test-Path -LiteralPath "$bin/cargo-zigbuild$suffix") -or
+            !(Test-Path -LiteralPath "$zig/zig$suffix")) {
             Write-Host "Installing Linux build tools into $tools"
             python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --upgrade --target $tools "ziglang==$zigVersion" "cargo-zigbuild==$zigbuildVersion"
             if ($LASTEXITCODE -ne 0) {
                 throw 'Could not install Linux tools. Check python -m pip and network access, or use -Platform windows.'
             }
         }
-        $env:PATH = "$bin;$zig;$env:PATH"
+        $env:PATH = $bin, $zig, $env:PATH -join [IO.Path]::PathSeparator
     }
 
     $ErrorActionPreference = 'Stop'
