@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 
 def packageLinux(source, output):
-    entry = tarfile.TarInfo("sblitilite")
+    entry = tarfile.TarInfo("sqlitilite")
     entry.size = source.stat().st_size
     entry.mode = 0o755
     with TemporaryDirectory(dir=output.parent) as temp:

@@ -2382,22 +2382,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sblitilite"
-version = "0.6.1"
-dependencies = [
- "anyhow",
- "blake3",
- "crossterm",
- "eframe",
- "ratatui",
- "rfd",
- "rusqlite",
- "same-file",
- "tempfile",
- "unicode-width",
-]
-
-[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2588,6 +2572,22 @@ checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
+]
+
+[[package]]
+name = "sqlitilite"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "crossterm",
+ "eframe",
+ "ratatui",
+ "rfd",
+ "rusqlite",
+ "same-file",
+ "tempfile",
+ "unicode-width",
 ]
 
 [[package]]

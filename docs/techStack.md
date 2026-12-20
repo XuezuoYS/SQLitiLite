@@ -1,6 +1,6 @@
 # 技术栈与模块边界
 
-SQLitiLite 用 Rust 2024 和 Cargo 构建。每个平台发布一个 `sblitilite` 可执行文件。Windows 使用 MSVC，Linux 面向 X11 和 Wayland 桌面。终端界面也要能在没有桌面会话的环境里启动。
+SQLitiLite 用 Rust 2024 和 Cargo 构建。每个平台发布一个 `sqlitilite` 可执行文件。Windows 使用 MSVC，Linux 面向 X11 和 Wayland 桌面。终端界面也要能在没有桌面会话的环境里启动。
 
 | 部分 | 选择 | 职责 |
 | --- | --- | --- |

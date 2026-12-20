@@ -35,15 +35,15 @@
 
 ### Linux
 
-Linux 版面向 glibc 2.28 及以上环境。压缩包内只有可执行文件 `sblitilite`。在下载目录运行以下命令，安装到当前用户目录，无需管理员权限。再次解压会覆盖同名文件。
+Linux 版面向 glibc 2.28 及以上环境。压缩包内只有可执行文件 `sqlitilite`。在下载目录运行以下命令，安装到当前用户目录，无需管理员权限。再次解压会覆盖同名文件。
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 tar -xzf sqlitilite-v0.6.1-linux-x64.tar.gz -C "$HOME/.local/bin"
-"$HOME/.local/bin/sblitilite" --tui ./app.db
+"$HOME/.local/bin/sqlitilite" --tui ./app.db
 ```
 
-如果 `~/.local/bin` 已在 `PATH` 中，可直接输入 `sblitilite`。这种安装方式不经过系统包管理器。卸载时删除 `~/.local/bin/sblitilite` 即可。
+如果 `~/.local/bin` 已在 `PATH` 中，可直接输入 `sqlitilite`。这种安装方式不经过系统包管理器。卸载时删除 `~/.local/bin/sqlitilite` 即可。
 
 Linux 桌面默认用 GUI。SSH 会话或没有显示服务的 Linux 默认用 TUI。使用 UTF-8 和支持中文的字体，推荐 100 列、28 行。最小可用尺寸为 48 列、16 行。窗口过小时暂停操作，放大后继续。
 
@@ -51,7 +51,7 @@ Linux 桌面默认用 GUI。SSH 会话或没有显示服务的 Linux 默认用 T
 
 ## SSH 远程操作
 
-在服务器上运行程序，直接打开服务器本地的 SQLite 文件。用 `-t` 分配交互终端，例如 `ssh -t user@host 'sblitilite --tui /srv/data/app.db'`。
+在服务器上运行程序，直接打开服务器本地的 SQLite 文件。用 `-t` 分配交互终端，例如 `ssh -t user@host 'sqlitilite --tui /srv/data/app.db'`。
 
 如果终端占用了功能键或组合键，可用下列按键。输入框中的普通字母和数字仍用于输入。
 
@@ -237,7 +237,9 @@ cargo clippy --release --locked --all-targets -- -D warnings
 
 ### 构建发布文件
 
-在 Windows 上运行 PowerShell 脚本。构建 Linux 版还需安装 Rust 目标 `x86_64-unknown-linux-gnu`，并将 Zig、cargo-zigbuild 和 Python 3.9 以上版本的 `python` 加入 PATH。打包只用 Python 标准库。本次使用 Zig 0.14.1 和 cargo-zigbuild 0.25.0。
+在 Windows 上用 PowerShell 运行脚本。只构建 Windows 版无需 Python 或 Zig。构建 Linux 版时，请先运行 `rustup target add x86_64-unknown-linux-gnu`，并确保 `python` 可运行 Python 3.9 或更高版本。
+
+脚本优先使用 PATH 中已有的 Zig 和 cargo-zigbuild。如果缺少其中任一个，脚本会通过 `python -m pip` 将 Zig 0.14.1 和 cargo-zigbuild 0.25.0 安装到项目的 `target/buildTools/`，只在构建期间调整 PATH。首次安装可能需要联网。后续构建会复用这些工具，执行 `cargo clean` 后需要重新安装。
 
 ```powershell
 .\buildRelease.ps1                    # 两个平台

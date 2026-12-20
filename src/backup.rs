@@ -142,7 +142,7 @@ pub fn inventory(path: &Path) -> Result<Inventory> {
         ensure!(manifest.metadata()?.len() <= 1024, "备份记录过长");
         let raw = fs::read_to_string(&manifest)?;
         let mut lines = raw.lines();
-        ensure!(lines.next() == Some("sblitilite v1"), "备份记录冲突");
+        ensure!(lines.next() == Some("sqlitilite v1"), "备份记录冲突");
         let hashes: Vec<_> = lines.collect();
         ensure!((1..=9).contains(&hashes.len()), "备份记录损坏");
         result.count = Some(hashes.len());
@@ -224,7 +224,7 @@ pub fn create(db: &Connection, path: &Path, count: usize) -> Result<()> {
         return syncDirectory(dir);
     }
     let mut record = NamedTempFile::new_in(dir)?;
-    writeln!(record, "sblitilite v1\n{hash}")?;
+    writeln!(record, "sqlitilite v1\n{hash}")?;
     for i in 0..count - 1 {
         writeln!(record, "{}", old.get(i).map_or("-", |e| e.1.as_str()))?
     }
