@@ -4,6 +4,7 @@ use crate::{
 };
 use Action::*;
 use eframe::egui::{Color32 as C, *};
+mod gridMenu;
 const INK: C = C::from_rgb(27, 43, 57);
 const MUTED: C = C::from_rgb(92, 113, 130);
 const LINE: C = C::from_rgb(223, 230, 235);
@@ -203,7 +204,7 @@ fn openFile(s: &mut Session) {
 impl Workspace {
     fn shortcuts(&mut self, ui: &Ui) {
         let s = &mut self.s;
-        if s.form.is_some() {
+        if s.form.is_some() || Popup::is_any_open(ui.ctx()) {
             return;
         }
         if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
@@ -229,10 +230,7 @@ impl Workspace {
         }
         if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) || (ctrl && key(Key::C))
         {
-            s.run(Session::copyCells);
-            if s.error.is_empty() {
-                ui.ctx().copy_text(s.clipboard.clone());
-            }
+            gridMenu::copy(ui, s);
             return;
         }
         if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Cut))) {
@@ -648,10 +646,7 @@ impl Workspace {
                 idle.corner_radius = 6.into();
                 ui.menu_button(RichText::new("更多操作").color(INK).size(14.), |ui| {
                     if ui.button("复制选区    Ctrl+C").clicked() {
-                        s.run(Session::copyCells);
-                        if s.error.is_empty() {
-                            ui.ctx().copy_text(s.clipboard.clone());
-                        }
+                        gridMenu::copy(ui, s);
                         ui.close();
                     }
                     for (title, action) in [
@@ -795,6 +790,8 @@ impl Workspace {
         let mut gridUi = ui.new_child(UiBuilder::new().max_rect(gridRect.shrink(1.)));
         gridUi.set_clip_rect(gridRect.shrink(1.));
         let mut sort = None;
+        let mut menu = None;
+        let mut selectedRow = None;
         let mut edit = false;
         let reveal = self.reveal;
         self.reveal = false;
@@ -842,9 +839,19 @@ impl Workspace {
                     } else if i % 2 == 1 {
                         fill(&p, r, 0, C::from_rgb(250, 251, 252))
                     }
+                    let number = boxAt(start.x, y, 50., rowH);
+                    let response = ui
+                        .interact(number, Id::unique(("row", i)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("单击选中整行，右键或长按管理行");
+                    if response.secondary_clicked() {
+                        menu = Some(gridMenu::Target::Row(i));
+                    } else if response.clicked() {
+                        selectedRow = Some(gridMenu::Target::Row(i));
+                    }
                     centered(
                         &p,
-                        boxAt(start.x, y, 50., rowH),
+                        number,
                         &format!("{}{}", s.rowMark(i), s.view.page * PAGE + i + 1),
                         13.,
                         MUTED,
@@ -853,6 +860,9 @@ impl Workspace {
                     for (j, v) in row.iter().enumerate() {
                         let r = boxAt(x, y, widths[j], rowH);
                         let res = ui.interact(r, Id::unique(("cell", i, j)), Sense::click());
+                        if res.secondary_clicked() {
+                            menu = Some(gridMenu::Target::Cell(i, j));
+                        }
                         if res.clicked() {
                             if ui.input(|i| i.modifiers.shift) {
                                 s.anchor.get_or_insert((s.row, s.col));
@@ -910,16 +920,21 @@ impl Workspace {
                         if c.pk { ACCENT } else { INK },
                     );
                     line(&p, x, y + 12., x, y + 31., LINE);
-                    if hit(ui, r, &format!("sort{j}"))
-                        .on_hover_text(format!("{}  {}", c.name, c.kind))
-                        .clicked()
-                    {
+                    let res = hit(ui, r, &format!("sort{j}"))
+                        .on_hover_text(format!("{}  {}\n右键或长按管理列", c.name, c.kind));
+                    if res.secondary_clicked() {
+                        menu = Some(gridMenu::Target::Column(j));
+                    } else if res.clicked() {
                         sort = Some(j)
                     }
                     x += widths[j]
                 }
                 line(&p, start.x, y + 43., start.x + total, y + 43., LINE);
             });
+        if let Some(row) = selectedRow {
+            row.select(s);
+        }
+        gridMenu::show(&gridUi, s, menu);
         if let Some(i) = sort {
             s.browse(move |a| a.sort(i))
         }
@@ -1477,7 +1492,7 @@ impl Workspace {
         } else if s.pending() > 0 {
             "修改仅保存在内存中"
         } else {
-            "本地工作区"
+            "右键或长按单元格、行号或列头可打开菜单"
         };
         let status = boxAt(side + 23., h - 32., w - side - 218., 32.);
         clip(
@@ -1545,6 +1560,9 @@ mod tests {
         frame(ctx, app, vec![]);
     }
     fn click(ctx: &Context, app: &mut Workspace, pos: Pos2) {
+        pointerClick(ctx, app, pos, PointerButton::Primary);
+    }
+    fn pointerClick(ctx: &Context, app: &mut Workspace, pos: Pos2, button: PointerButton) {
         frame(ctx, app, vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             frame(
@@ -1552,13 +1570,100 @@ mod tests {
                 app,
                 vec![Event::PointerButton {
                     pos,
-                    button: PointerButton::Primary,
+                    button,
                     pressed,
                     modifiers: Modifiers::NONE,
                 }],
             )
         }
         frame(ctx, app, vec![]);
+    }
+    #[test]
+    fn guiGridMenus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("menus.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY,name TEXT);
+             INSERT INTO items VALUES(1,'abc'),(2,'xyz')",
+            )
+            .unwrap();
+        let mut app = Workspace {
+            s: Session::new(Some(path)),
+            find: String::new(),
+            reveal: false,
+        };
+        let ctx = Context::default();
+        fonts(&ctx);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let right = |app: &mut Workspace, pos| {
+            pointerClick(&ctx, app, pos, PointerButton::Secondary);
+            assert!(Popup::is_any_open(&ctx));
+        };
+        right(&mut app, pos2(800., 320.));
+        assert_eq!(app.s.bounds(), (1, 1, 1, 1));
+        click(&ctx, &mut app, pos2(832., 340.));
+        assert_eq!(app.s.form.as_ref().unwrap().action, Inspect);
+        app.s.cancel();
+        frame(&ctx, &mut app, vec![]);
+        right(&mut app, pos2(275., 320.));
+        assert_eq!(app.s.bounds(), (1, 0, 1, 1));
+        right(&mut app, pos2(800., 245.));
+        assert!(app.s.view.sort.is_empty());
+        assert_eq!(app.s.bounds(), (0, 1, 1, 1));
+        key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+        right(&mut app, pos2(800., 320.));
+        assert_eq!(app.s.bounds(), (0, 1, 1, 1));
+        click(&ctx, &mut app, pos2(832., 340.));
+        assert_eq!(app.s.clipboard, "abc\nxyz");
+
+        app.s.db.as_mut().unwrap().mode = Mode::Safe;
+        right(&mut app, pos2(275., 320.));
+        click(&ctx, &mut app, pos2(310., 442.));
+        assert_eq!(app.s.form.as_ref().unwrap().action, Delete);
+        assert_eq!(app.s.pending(), 0);
+        app.s.cancel();
+        frame(&ctx, &mut app, vec![]);
+
+        let pos = pos2(800., 245.);
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(0),
+            id: TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                touch(TouchPhase::Start),
+                press(true),
+            ],
+        );
+        for _ in 0..60 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        frame(
+            &ctx,
+            &mut app,
+            vec![touch(TouchPhase::End), press(false), Event::PointerGone],
+        );
+        assert!(Popup::is_any_open(&ctx));
+        assert_eq!(app.s.bounds(), (0, 1, 1, 1));
+        assert!(app.s.view.sort.is_empty());
+        click(&ctx, &mut app, pos2(832., 370.));
+        assert_eq!(app.s.view.sort, vec![("name".into(), true)]);
     }
     #[test]
     fn guiSqlAndFilter() {

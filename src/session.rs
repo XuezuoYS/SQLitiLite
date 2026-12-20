@@ -383,13 +383,17 @@ impl Session {
         Ok(())
     }
     pub fn sort(&mut self, i: usize) -> Result<()> {
+        let name = &self.grid.columns.get(i).context("无效列")?.name;
+        let desc = matches!(self.view.sort.as_slice(),[(n,false)] if n==name);
+        self.sortColumn(i, desc)
+    }
+    pub fn sortColumn(&mut self, i: usize, desc: bool) -> Result<()> {
         ensure!(
             !self.view.schema && self.view.query.is_empty(),
             "仅数据表支持点击排序"
         );
         let mut v = self.view.clone();
         let name = self.grid.columns.get(i).context("无效列")?.name.clone();
-        let desc = matches!(v.sort.as_slice(),[(n,false)] if *n==name);
         v.sort = vec![(name, desc)];
         v.page = 0;
         self.load(v)
