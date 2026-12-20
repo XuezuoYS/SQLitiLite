@@ -10,7 +10,7 @@ blake3 = "1"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
-rusqlite = { version = "0.44", features = ["bundled", "backup", "hooks", "extra_check", "limits"] }
+rusqlite = { version = "0.44", features = ["bundled", "column_metadata", "backup", "hooks", "extra_check", "limits"] }
 rfd = "0.18"
 same-file = "1"
 tempfile = "3"

@@ -16,6 +16,7 @@ pub(super) fn visible(s: &Session) -> bool {
 
 pub(super) fn open(ui: &Ui, s: &mut Session) {
     if !visible(s) {
+        s.rememberQueryStart();
         s.queryDraft = Some(s.defaultQuery());
         s.error.clear();
     }
@@ -28,7 +29,7 @@ pub(super) fn openRecent(ui: &Ui) {
 
 pub(super) fn close(ui: &Ui, s: &mut Session) {
     ui.memory_mut(|m| m.surrender_focus(editorId()));
-    s.browse(|a| a.tab(false));
+    s.browse(Session::closeQuery);
 }
 
 fn setCursor(ui: &Ui, output: &mut TextEditOutput, cursor: text::CCursor) {

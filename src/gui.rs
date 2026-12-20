@@ -232,6 +232,7 @@ impl Workspace {
                 return;
             }
             if key(Key::Escape) && sqlEditor::visible(s) {
+                self.reveal = true;
                 sqlEditor::close(ui, s);
                 return;
             }
@@ -648,6 +649,7 @@ impl Workspace {
                 if a != Query {
                     s.ask(a);
                 } else if sqlEditor::visible(s) {
+                    self.reveal = true;
                     sqlEditor::close(ui, s);
                     return;
                 } else {
@@ -663,6 +665,11 @@ impl Workspace {
                 fill(&p, boxAt(r.left(), 157., 52., 3.), 1, ACCENT)
             }
             if hit(ui, r, t).clicked() {
+                if i == 0 && sqlEditor::visible(s) {
+                    self.reveal = true;
+                    sqlEditor::close(ui, s);
+                    return;
+                }
                 s.run(|a| a.tab(i == 1))
             }
         }
@@ -1768,6 +1775,7 @@ mod tests {
         assert_eq!(app.s.view.query, "SELECT 43");
         assert_eq!(app.s.queryDraft.as_deref(), Some("SELECT FROM"));
         click(&ctx, &mut app, toggle);
+        assert!(app.s.message.contains("无法定位"));
         assert!(app.s.queryDraft.is_none());
         assert!(app.s.view.query.is_empty());
         assert_eq!(app.s.grid.rows.len(), 2);
@@ -1786,6 +1794,12 @@ mod tests {
         assert_eq!(app.s.queryDraft.as_deref(), Some("SELECT"));
         key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
         assert_eq!(app.s.queryDraft.as_deref(), Some("SELECT\n    "));
+        app.s.queryDraft = Some("SELECT id FROM t ORDER BY id DESC".into());
+        key(&ctx, &mut app, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(app.s.grid.rows.len(), 2);
+        click(&ctx, &mut app, toggle);
+        assert_eq!(app.s.row, 1);
+        assert!(app.s.message.is_empty());
     }
     #[test]
     fn guiSqlAndFilter() {

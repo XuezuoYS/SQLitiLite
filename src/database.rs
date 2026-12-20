@@ -29,6 +29,12 @@ impl Mode {
         }
     }
 }
+fn rowIdName(columns: &[Column]) -> Option<&'static str> {
+    ["rowid", "_rowid_", "oid"]
+        .into_iter()
+        .find(|k| !columns.iter().any(|c| c.name.eq_ignore_ascii_case(k)))
+}
+
 pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -61,6 +67,7 @@ pub struct Column {
     pub kind: String,
     pub pk: bool,
     pub generated: bool,
+    pub origin: Option<(String, String)>,
 }
 #[derive(Default)]
 pub struct Grid {
@@ -615,9 +622,73 @@ impl Database {
                     kind: r.get(1)?,
                     pk: r.get::<_, i64>(2)? > 0,
                     generated: r.get::<_, i64>(3)? > 0,
+                    origin: None,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+    fn tableKind(&self, table: &str) -> rusqlite::Result<(bool, bool)> {
+        self.db().query_row(
+            "SELECT type='table',wr FROM pragma_table_list WHERE schema='main' AND name=?",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+    // Find the position in the same unfiltered order used by read(). A rowid is
+    // a key, not a row number: deleted rows and negative ids leave gaps.
+    pub fn locateRow(
+        &self,
+        table: &str,
+        columns: &[Column],
+        fields: &[(&str, &Value)],
+    ) -> Result<Option<usize>> {
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let db = self.db();
+        let (ordinary, wr) = self.tableKind(table)?;
+        if !ordinary {
+            return Ok(None);
+        }
+        let source = format!("main.{}", quote(table));
+        // Row-value IS compares NULLs and avoids deeply nested AND on wide tables.
+        let names = fields
+            .iter()
+            .map(|(name, _)| format!("{} COLLATE BINARY", quote(name)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let params = vec!["?"; fields.len()].join(",");
+        let predicate = format!("({names}) IS ({params})");
+        let rowid = rowIdName(columns).filter(|_| !wr);
+        let sql = if let Some(id) = rowid {
+            format!("SELECT {id} FROM {source} WHERE {predicate} LIMIT 2")
+        } else {
+            // WITHOUT ROWID tables are scanned in primary-key order. Keep the
+            // predicate outside the numbering step so it cannot reorder rows.
+            format!(
+                "SELECT pos FROM (SELECT row_number() OVER () - 1 AS pos,
+                ({predicate}) AS hit FROM {source} NOT INDEXED) WHERE hit LIMIT 2"
+            )
+        };
+        let mut stmt = db.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(fields.iter().map(|(_, value)| value)))?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let key: i64 = row.get(0)?;
+        if rows.next()?.is_some() {
+            return Ok(None);
+        }
+        let index = if let Some(id) = rowid {
+            db.query_row(
+                &format!("SELECT count(*) FROM {source} WHERE {id} < ?"),
+                [key],
+                |r| r.get(0),
+            )?
+        } else {
+            key
+        };
+        Ok(Some(index.try_into()?))
     }
     pub fn read(
         &mut self,
@@ -656,12 +727,7 @@ impl Database {
         }
         let columns = self.columns(&v.table)?;
         ensure!(!columns.is_empty(), "没有可显示的列");
-        let (kind, wr): (String, bool) = db.query_row(
-            "SELECT type,wr FROM pragma_table_list WHERE schema='main' AND name=?",
-            [&v.table],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let ordinary = kind == "table";
+        let (ordinary, wr) = self.tableKind(&v.table)?;
         let mut keyNames = vec![];
         if ordinary {
             if wr {
@@ -670,10 +736,7 @@ impl Database {
                     .filter(|c| c.pk)
                     .map(|c| c.name.clone())
                     .collect()
-            } else if let Some(id) = ["rowid", "_rowid_", "oid"]
-                .into_iter()
-                .find(|k| !columns.iter().any(|c| c.name.eq_ignore_ascii_case(k)))
-            {
+            } else if let Some(id) = rowIdName(&columns) {
                 keyNames.push(id.into())
             }
         }
@@ -823,9 +886,14 @@ fn fetch(
     );
     if grid.columns.is_empty() {
         grid.columns = stmt
-            .column_names()
-            .map(|s| Column {
-                name: s.to_string(),
+            .columns_with_metadata()
+            .map(|column| Column {
+                name: column.name().to_owned(),
+                origin: column
+                    .table_name()
+                    .zip(column.origin_name())
+                    .filter(|_| column.database_name() == Some("main"))
+                    .map(|(table, name)| (table.to_owned(), name.to_owned())),
                 ..Default::default()
             })
             .collect()

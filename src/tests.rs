@@ -1917,3 +1917,93 @@ fn pageSizesAndTotals() {
         s.cancel();
     }
 }
+
+fn runQuery(s: &mut Session, sql: &str) {
+    s.ask(Query);
+    s.form.as_mut().unwrap().fields[0].1 = sql.to_owned();
+    s.submit();
+    ok(s);
+}
+
+#[test]
+fn queryFocusFollowsJoinedSourceAndAlias() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("focus.db");
+    Connection::open(&path)?.execute_batch(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO a VALUES(1,'a');
+         CREATE TABLE b(id INTEGER PRIMARY KEY, name TEXT, owner INTEGER);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<63)
+         INSERT INTO b SELECT i*3-30, 'same', 1 FROM n;",
+    )?;
+    let mut s = Session::new(Some(path));
+    s.resizePage(10)?;
+    assert_eq!(s.view.table, "a");
+    runQuery(
+        &mut s,
+        "SELECT a.name, b.id AS key, b.name AS label FROM a JOIN b ON a.id=b.owner ORDER BY b.id DESC",
+    );
+    s.page(true)?;
+    s.row = 1;
+    s.col = 2;
+    let id = s.grid.rows[s.row][1].clone();
+    s.closeQuery()?;
+    assert_eq!(s.view.table, "b");
+    assert_eq!((s.view.page, s.row, s.col), (5, 1, 1));
+    assert_eq!(s.grid.rows[s.row][0], id);
+    assert_eq!(s.view.size(), 10);
+    assert!(s.message.is_empty());
+    Ok(())
+}
+
+#[test]
+fn queryFocusRestoresOriginalCellOnAmbiguity() -> anyhow::Result<()> {
+    let (_dir, mut s) = fixture();
+    s.ask(Filter);
+    s.form.as_mut().unwrap().fields[1].1 = "id=2".into();
+    s.submit();
+    ok(&s);
+    s.col = 1;
+    s.rememberQueryStart();
+    runQuery(&mut s, "SELECT id FROM items WHERE id=1");
+    runQuery(&mut s, "SELECT count(*) AS v FROM items");
+    s.closeQuery()?;
+    assert!(s.view.condition.is_empty());
+    assert_eq!((s.row, s.col), (1, 1));
+    assert!(s.message.contains("无法定位"));
+    for sql in [
+        "SELECT upper(v) AS v FROM items",
+        "SELECT v FROM items WHERE 0",
+        "SELECT v FROM items WHERE 0 UNION ALL SELECT 'old'",
+    ] {
+        runQuery(&mut s, sql);
+        s.closeQuery()?;
+        assert_eq!((s.row, s.col), (1, 1));
+        assert!(s.message.contains("无法定位"));
+    }
+    Ok(())
+}
+
+#[test]
+fn queryFocusHandlesCompositeKeysAndDuplicateProjection() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("composite.db");
+    Connection::open(&path)?.execute_batch(
+        "CREATE TABLE t(a TEXT,b INT,v TEXT,PRIMARY KEY(a,b DESC)) WITHOUT ROWID;
+         INSERT INTO t VALUES('x',1,NULL),('x',2,NULL),('y',3,'ok');
+         CREATE INDEX byValue ON t(v);",
+    )?;
+    let mut s = Session::new(Some(path));
+    s.row = 2;
+    s.col = 1;
+    runQuery(&mut s, "SELECT v FROM t WHERE a='x' LIMIT 1");
+    s.closeQuery()?;
+    assert_eq!((s.row, s.col), (2, 1));
+    assert!(s.message.contains("无法定位"));
+    runQuery(&mut s, "SELECT v AS result,b,a FROM t WHERE a='x' AND b=1");
+    s.closeQuery()?;
+    assert_eq!(s.col, 2);
+    assert_eq!(display(&s.grid.rows[s.row][1]), "1");
+    assert!(s.message.is_empty());
+    Ok(())
+}

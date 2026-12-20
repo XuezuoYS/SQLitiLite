@@ -9,6 +9,7 @@ pub(super) fn visible(s: &Session) -> bool {
 }
 
 pub(super) fn edit(s: &mut Session) {
+    s.rememberQueryStart();
     // A fresh editor starts with this table, not the last item in history.
     if s.db.is_some() && s.queryDraft.is_none() {
         s.queryDraft = Some(if s.view.query.is_empty() {
@@ -25,11 +26,7 @@ pub(super) fn edit(s: &mut Session) {
 }
 
 pub(super) fn close(s: &mut Session) {
-    s.browse(|a| {
-        a.tab(false)?;
-        a.cancel();
-        Ok(())
-    });
+    s.browse(Session::closeQuery);
 }
 
 pub(super) fn backTab(k: KeyEvent) -> bool {

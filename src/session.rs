@@ -1,4 +1,5 @@
 use crate::{backup, database::*, settings};
+mod queryFocus;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::types::Value;
 use std::path::{Path, PathBuf};
@@ -184,6 +185,7 @@ pub struct Session {
     pub view: View,
     pub grid: Grid,
     pub queryDraft: Option<String>,
+    queryStart: Option<queryFocus::SavedCell>,
     pub row: usize,
     pub col: usize,
     pub form: Option<Form>,
@@ -329,6 +331,7 @@ impl Session {
         self.original = None;
         self.db = Some(db);
         self.view = View::default();
+        self.queryStart = None;
         self.queryDraft = None;
         self.form = None;
         self.recent.clear();
@@ -376,7 +379,13 @@ impl Session {
         self.load(self.view.clone())
     }
     fn load(&mut self, v: View) -> Result<()> {
+        if !v.query.is_empty() {
+            self.rememberQueryStart();
+        }
         self.loadPage(v, None, None)?;
+        if self.view.query.is_empty() {
+            self.queryStart = None;
+        }
         self.queryDraft = None;
         Ok(())
     }

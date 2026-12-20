@@ -1625,8 +1625,9 @@ mod tests {
         assert_eq!(s.view.page, 1);
         press(&mut s, K::F(6), M::NONE);
         assert!(!sqlPanel::visible(&s));
-        assert_eq!(s.view.page, 0);
+        assert_eq!((s.view.page, s.row, s.col), (1, 0, 0));
         assert_eq!(s.grid.columns[0].name, "id");
+        assert_eq!(crate::database::display(&s.grid.rows[s.row][s.col]), "51");
         press(&mut s, K::F(6), M::NONE);
         assert_eq!(s.form.as_ref().unwrap().fields[0].1, s.defaultQuery());
         press(&mut s, K::Esc, M::NONE);
