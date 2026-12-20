@@ -99,6 +99,16 @@ impl Session {
             job.navigation = true;
         }
     }
+    pub fn runDraft(&mut self) {
+        self.ask(Query);
+        if self.form.as_ref().is_some_and(|f| f.action == Query) {
+            self.background("正在查询", true, |s| {
+                s.submit();
+                // The pinned editor keeps the draft on error.
+                s.form = None;
+            });
+        }
+    }
     pub fn submitInteractive(&mut self) {
         let Some(f) = self.form.as_ref() else { return };
         match f.action {

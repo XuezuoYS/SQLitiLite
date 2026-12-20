@@ -45,19 +45,19 @@ pub fn exportWith<T>(
         .context("无法导出，不会覆盖已有文件")?;
     Ok(result)
 }
-pub fn dump(bytes: &[u8], offset: usize, stride: usize) -> String {
+pub fn dump(bytes: &[u8], offset: usize, stride: usize, lines: usize) -> String {
     let mut s = format!(
         "{} B    第 {} / {} 页\n",
         bytes.len(),
         offset + 1,
-        bytes.len().div_ceil(stride * 8).max(1)
+        bytes.len().div_ceil(stride * lines).max(1)
     );
-    for (i, chunk) in bytes[(offset * stride * 8).min(bytes.len())..]
+    for (i, chunk) in bytes[(offset * stride * lines).min(bytes.len())..]
         .chunks(stride)
-        .take(8)
+        .take(lines)
         .enumerate()
     {
-        let _ = write!(s, "{:08X}   ", offset * stride * 8 + i * stride);
+        let _ = write!(s, "{:08X}   ", offset * stride * lines + i * stride);
         for b in chunk {
             let _ = write!(s, "{b:02X} ");
         }

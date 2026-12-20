@@ -1322,7 +1322,11 @@ fn blobRoundTrip() {
     let f = s.form.as_mut().unwrap();
     assert_eq!(f.choices.len(), 1);
     f.blobPage(true, 16);
-    assert!(f.note.contains("00000080"));
+    assert!(f.note.contains("000000A0"));
+    f.resizeBlob(100, 16);
+    assert!(f.note.contains("第 1 / 44 页"));
+    f.blobPage(true, 16);
+    assert!(f.note.contains("00000640"));
     s.submit();
     ok(&s);
     for path in [
@@ -1860,4 +1864,56 @@ fn dropColumnWithPartialIndex() -> anyhow::Result<()> {
     assert_eq!(s.grid.columns.len(), 1);
     assert_eq!(display(&s.grid.keys[0][0]), "42");
     Ok(())
+}
+
+#[test]
+fn pageSizesAndTotals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pages.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY);
+         WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n<103)
+         INSERT INTO t SELECT n FROM nums;",
+        )
+        .unwrap();
+    let mut s = Session::new(Some(path));
+    assert_eq!(s.pageLabel(), "第 1 / 3 页");
+    s.page(true).unwrap();
+    s.row = 45;
+    for n in [10, 20, 50, 100] {
+        s.resizePage(n).unwrap();
+        assert_eq!(display(&s.grid.rows[s.row][0]), "96");
+        assert_eq!(s.grid.rows.len(), n);
+        s.page(true).unwrap();
+        assert_eq!(s.grid.rows.len(), 3);
+        assert!(!s.grid.more);
+        s.page(false).unwrap();
+        s.row = n - 5;
+    }
+    s.resizePage(10).unwrap();
+    s.ask(Filter);
+    s.form.as_mut().unwrap().fields[1].1 = "id<=20".into();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.pageLabel(), "第 1 / 2 页");
+    s.page(true).unwrap();
+    assert_eq!(s.pageLabel(), "第 2 / 2 页");
+    s.ask(Query);
+    s.form.as_mut().unwrap().fields[0].1 = "SELECT id FROM t LIMIT 23;".into();
+    s.submit();
+    ok(&s);
+    s.queryDraft = Some("SELECT 1".into());
+    s.page(true).unwrap();
+    assert_eq!(s.pageLabel(), "第 2 / 3 页");
+    assert_eq!(s.queryDraft.as_deref(), Some("SELECT 1"));
+    s.tab(true).unwrap();
+    assert_eq!(s.grid.total, 1);
+    assert!(s.queryDraft.is_none());
+    for action in [Help, Inspect, Structure] {
+        s.ask(action);
+        assert_eq!(s.form.as_ref().unwrap().accept(), "关闭");
+        s.cancel();
+    }
 }

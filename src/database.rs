@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-pub const PAGE: usize = 50;
+pub const PAGE_SIZES: [usize; 4] = [10, 20, 50, 100];
 const BUDGET: i64 = 64 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -71,6 +71,7 @@ pub struct Grid {
     pub keys: Vec<Vec<Value>>,
     pub keyNames: Vec<String>,
     pub more: bool,
+    pub total: usize,
     pub ordinary: bool,
 }
 #[derive(Clone)]
@@ -115,11 +116,20 @@ pub enum Kind {
 pub struct View {
     pub table: String,
     pub page: usize,
+    pub pageSize: Option<usize>,
     pub filter: String,
     pub condition: String,
     pub sort: Vec<(String, bool)>,
     pub schema: bool,
     pub query: String,
+}
+impl View {
+    pub fn size(&self) -> usize {
+        self.pageSize.unwrap_or(50)
+    }
+    pub fn offset(&self) -> usize {
+        self.page * self.size()
+    }
 }
 // On Unix, closing any extra file descriptor can release SQLite's process locks.
 #[cfg(unix)]
@@ -609,11 +619,24 @@ impl Database {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
-    pub fn read(&mut self, v: &View, boundary: Option<(i64, bool)>) -> Result<Grid> {
+    pub fn read(
+        &mut self,
+        v: &View,
+        boundary: Option<(i64, bool)>,
+        knownTotal: Option<usize>,
+    ) -> Result<Grid> {
         if !v.query.is_empty() {
             let db = self.shadow.as_mut().unwrap_or(&mut self.source);
             return restricted(db, true, false, |db| {
-                fetch(db, &v.query, vec![], Grid::default(), v.page * PAGE)
+                fetch(
+                    db,
+                    &v.query,
+                    vec![],
+                    Grid::default(),
+                    v.offset(),
+                    v.size(),
+                    knownTotal,
+                )
             });
         }
         if v.table.is_empty() {
@@ -626,7 +649,9 @@ impl Database {
                 "SELECT name AS 字段,type AS 类型,\"notnull\" AS 非空,dflt_value AS 默认值,pk AS 主键,hidden AS 生成列 FROM pragma_table_xinfo(?) ORDER BY cid",
                 vec![Value::Text(v.table.clone())],
                 Grid::default(),
-                v.page * PAGE,
+                v.offset(),
+                v.size(),
+                knownTotal,
             );
         }
         let columns = self.columns(&v.table)?;
@@ -672,6 +697,27 @@ impl Database {
         );
         sql.push_str(&clause);
         v.validateOrder(&columns)?;
+        // Count the filtered set before adding a rowid boundary. Reuse it across pages.
+        let count = |db: &Connection| -> Result<usize> {
+            let n: i64 = db.query_row(
+                &format!("SELECT count(*) FROM main.{}{clause}", quote(&v.table)),
+                params_from_iter(&args),
+                |r| r.get(0),
+            )?;
+            Ok(n.try_into()?)
+        };
+        let total = match knownTotal {
+            Some(n) => n,
+            None if ordinary => count(db)?,
+            // A view may contain an unbounded recursive query.
+            None => restricted(
+                self.shadow.as_mut().unwrap_or(&mut self.source),
+                true,
+                false,
+                count,
+            )?,
+        };
+        let db = self.db();
         // Only an unshadowed rowid has a unique integer order independent of collation.
         // INTEGER PRIMARY KEY DESC and composite keys can have a separate PK index.
         let byAlias = if let [(name, _)] = v.sort.as_slice() {
@@ -692,7 +738,7 @@ impl Database {
         let rowidOrder = ordinary && !wr && !keyNames.is_empty() && (v.sort.is_empty() || byAlias);
         let descending = v.sort.first().is_some_and(|(_, d)| *d);
         let mut reverse = false;
-        let mut offset = v.page * PAGE;
+        let mut offset = v.offset();
         if rowidOrder {
             let id = quote(&keyNames[0]);
             if let Some((key, next)) = boundary {
@@ -715,7 +761,7 @@ impl Database {
             sql.push_str(" ORDER BY ");
             sql.push_str(&v.ordering());
         }
-        sql.push_str(&format!(" LIMIT {} OFFSET {offset}", PAGE + 1));
+        sql.push_str(&format!(" LIMIT {} OFFSET {offset}", v.size() + 1));
         let mut grid = fetch(
             db,
             &sql,
@@ -728,11 +774,16 @@ impl Database {
                 ..Default::default()
             },
             0,
+            v.size(),
+            Some(total),
         )?;
         if reverse {
             grid.rows.reverse();
             grid.keys.reverse();
             grid.more = true;
+        }
+        if !grid.more {
+            grid.total = v.offset() + grid.rows.len();
         }
         if self.queued {
             for c in self.changes.iter().flat_map(Change::steps) {
@@ -762,6 +813,8 @@ fn fetch(
     args: Vec<Value>,
     mut grid: Grid,
     skip: usize,
+    size: usize,
+    knownTotal: Option<usize>,
 ) -> Result<Grid> {
     let mut stmt = db.prepare(sql)?;
     ensure!(
@@ -785,7 +838,7 @@ fn fetch(
         }
     }
     while let Some(r) = rows.next()? {
-        if grid.rows.len() == PAGE {
+        if grid.rows.len() == size {
             grid.more = true;
             break;
         }
@@ -815,6 +868,20 @@ fn fetch(
         grid.keys.push(keys);
         grid.rows.push(values);
     }
+    // Arbitrary SQL (including PRAGMA and EXPLAIN) cannot always be wrapped in COUNT.
+    // Step the same statement without retaining values beyond this page.
+    grid.total = if let Some(total) = knownTotal {
+        total
+    } else {
+        let mut total = skip + grid.rows.len();
+        if grid.more {
+            total += 1;
+            while rows.next()?.is_some() {
+                total += 1;
+            }
+        }
+        total
+    };
     Ok(grid)
 }
 
@@ -847,9 +914,9 @@ fn deepPageUsesIndex() -> Result<()> {
             false
         }),
     )?;
-    let offset = db.read(&view, None)?;
+    let offset = db.read(&view, None, None)?;
     let full = ticks.swap(0, Relaxed);
-    let seek = db.read(&view, Some((90_000, true)))?;
+    let seek = db.read(&view, Some((90_000, true)), Some(offset.total))?;
     let indexed = ticks.load(Relaxed);
     assert_eq!(offset.rows, seek.rows);
     assert_eq!(offset.keys, seek.keys);

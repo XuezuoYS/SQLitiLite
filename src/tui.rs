@@ -1,5 +1,5 @@
 use crate::{
-    database::{Mode, PAGE, clean, preview},
+    database::{Mode, PAGE_SIZES, clean, preview},
     session::{Action, Session},
     terminalInput::{Pending, navigation, workspaceKey},
 };
@@ -247,6 +247,8 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         } else {
             "数据"
         };
+        let page = format!("{}  z:{}行", s.pageLabel(), s.view.size());
+        let pageWidth = page.width() as u16;
         let title = format!(
             "{}    /    {}    {}",
             s.view.table,
@@ -261,16 +263,16 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             f,
             l,
             4,
-            width.saturating_sub(14),
+            width.saturating_sub(pageWidth),
             &title,
             style(if side { DIM } else { MINT }, BG).bold(),
         );
         label(
             f,
-            w - 15,
+            w.saturating_sub(pageWidth + 1),
             4,
-            14,
-            &format!("第 {} 页", s.view.page + 1),
+            pageWidth,
+            &page,
             style(DIM, BG),
         );
         paint(f, Rect::new(l, 6, width, 1), BAR);
@@ -291,7 +293,7 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                     "{}{}{}",
                     if first + n == s.row { ">" } else { " " },
                     s.rowMark(first + n),
-                    s.view.page * PAGE + first + n + 1
+                    s.view.offset() + first + n + 1
                 ),
                 style(if first + n == s.row { MINT } else { DIM }, bg),
             )
@@ -565,15 +567,33 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             return;
         }
         if form.action == Blob {
-            let dump = crate::editing::dump(form.bytes.as_deref().unwrap(), form.offset, 8);
-            let top = r.y + 1 + (mh - 14) / 3;
-            for (i, line) in dump.lines().enumerate() {
+            let dump = crate::editing::dump(
+                form.bytes.as_deref().unwrap(),
+                form.offset,
+                8,
+                form.blobLines,
+            );
+            let top = r.y + 1;
+            let visible = (bottom - top - 2) as usize;
+            let skip = (form.blobLine + 1).saturating_sub(visible);
+            let mut lines = dump.lines();
+            let header = format!("{}  z:{}行", lines.next().unwrap(), form.blobLines);
+            for (i, line) in std::iter::once(header.as_str())
+                .chain(lines.skip(skip).take(visible))
+                .enumerate()
+            {
                 let row = top + i as u16;
                 if i == 0 {
                     label(f, x, row, width, line, style(MINT, BAR).bold());
                     continue;
                 }
-                let bg = if i % 2 == 0 { BG } else { BAR };
+                let bg = if skip + i - 1 == form.blobLine {
+                    ACTIVE
+                } else if i % 2 == 0 {
+                    BG
+                } else {
+                    BAR
+                };
                 paint(f, Rect::new(x, row, width, 1), bg);
                 label(f, x, row, 10, &line[..8], style(DIM, bg));
                 label(f, x + 11, row, 24, &line[11..35], style(LIGHT, bg));
@@ -601,7 +621,12 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             keys(
                 f,
                 Rect::new(x - 1, bottom + 1, width + 2, 1),
-                &[("Enter", "下一步"), ("Esc", "取消"), ("PgUp/Dn", "翻页")],
+                &[
+                    ("Enter", "下一步"),
+                    ("Esc", "取消"),
+                    ("PgUp/Dn", "翻页"),
+                    ("↑↓", "滚动"),
+                ],
             );
             return;
         }
@@ -861,18 +886,23 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         if !s.error.is_empty() {
             label(f, x, bottom - 1, width, &s.error, style(WARN, BAR))
         }
+        let actions = [
+            ("Enter", form.accept()),
+            ("Esc", "取消"),
+            if form.action == Settings {
+                ("1-9", "代数")
+            } else {
+                ("PgUp/Dn", "滚动")
+            },
+        ];
         keys(
             f,
             Rect::new(x - 1, bottom + 1, width + 2, 1),
-            &[
-                ("Enter", form.accept()),
-                ("Esc", "取消"),
-                if form.action == Settings {
-                    ("1-9", "代数")
-                } else {
-                    ("PgUp/Dn", "滚动")
-                },
-            ],
+            if form.closeOnly() {
+                &[("Esc", "关闭"), ("PgUp/Dn", "滚动")]
+            } else {
+                &actions
+            },
         )
     }
 }
@@ -1153,6 +1183,15 @@ fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize) {
         }
     }
     match k.code {
+        K::Char('z') if form.action == Blob => form.resizeBlob(nextSize(form.blobLines), 8),
+        K::Up if form.action == Blob => form.blobLine = form.blobLine.saturating_sub(1),
+        K::Down if form.action == Blob => {
+            let lines = form.bytes.as_ref().unwrap().len().div_ceil(8);
+            let count = lines
+                .saturating_sub(form.offset * form.blobLines)
+                .min(form.blobLines);
+            form.blobLine = (form.blobLine + 1).min(count.saturating_sub(1));
+        }
         K::PageDown | K::PageUp if form.action == Blob => form.blobPage(k.code == K::PageDown, 8),
         K::Esc => s.cancel(),
         K::Char('l') if k.modifiers.contains(M::CONTROL) && form.action == Query => s.ask(Recent),
@@ -1217,6 +1256,13 @@ fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize) {
         }
     }
 }
+fn nextSize(size: usize) -> usize {
+    PAGE_SIZES
+        .into_iter()
+        .find(|&n| n > size)
+        .unwrap_or(PAGE_SIZES[0])
+}
+
 fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
     if k.modifiers.contains(M::CONTROL) {
         match k.code {
@@ -1250,6 +1296,9 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
     }
     match k.code {
         K::Esc => s.anchor = None,
+        K::Char('z') if s.db.is_some() => {
+            s.browse(|a| a.resizePage(nextSize(a.view.size())));
+        }
         K::Char('q') => s.requestQuit(),
         K::Char('o') => s.ask(Open),
         K::Char('s') if k.modifiers.contains(M::ALT) => s.run(|a| a.tab(!a.view.schema)),

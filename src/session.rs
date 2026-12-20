@@ -65,6 +65,8 @@ pub struct Form {
     pub focus: usize,
     pub initial: bool,
     pub offset: usize,
+    pub blobLines: usize,
+    pub blobLine: usize,
 }
 impl Form {
     fn new(action: Action, title: &str, note: &str) -> Self {
@@ -83,6 +85,8 @@ impl Form {
             focus: 0,
             initial: true,
             offset: 0,
+            blobLines: PAGE_SIZES[0],
+            blobLine: 0,
         }
     }
     fn field(&mut self, name: &str, value: &str) {
@@ -97,11 +101,25 @@ impl Form {
     pub fn blobPage(&mut self, next: bool, stride: usize) {
         if let Some(bytes) = &self.bytes {
             self.offset = if next {
-                (self.offset + 1).min(bytes.len().div_ceil(stride * 8).saturating_sub(1))
+                (self.offset + 1).min(
+                    bytes
+                        .len()
+                        .div_ceil(stride * self.blobLines)
+                        .saturating_sub(1),
+                )
             } else {
                 self.offset.saturating_sub(1)
             };
-            self.note = crate::editing::dump(bytes, self.offset, stride);
+            self.blobLine = 0;
+            self.note = crate::editing::dump(bytes, self.offset, stride, self.blobLines);
+        }
+    }
+    pub fn resizeBlob(&mut self, lines: usize, stride: usize) {
+        if let Some(bytes) = &self.bytes {
+            self.offset = self.offset * self.blobLines / lines;
+            self.blobLines = lines;
+            self.blobLine = 0;
+            self.note = crate::editing::dump(bytes, self.offset, stride, lines);
         }
     }
     pub fn designerColumn(&mut self, add: bool) {
@@ -122,12 +140,21 @@ impl Form {
             self.focus = self.focus.min(self.fields.len() - 1);
         }
     }
+    pub fn closeOnly(&self) -> bool {
+        matches!(self.action, Help | Inspect)
+            || (self.action == Structure
+                && self
+                    .fields
+                    .first()
+                    .is_none_or(|(_, value)| value.trim().is_empty()))
+    }
     pub fn accept(&self) -> &'static str {
         match self.action {
+            _ if self.closeOnly() => "关闭",
             Review | Create => "下一步",
             CreateConfirm => "确认创建",
             Settings => "保存设置",
-            Structure if !self.choices.is_empty() => "下一步",
+            Structure => "下一步",
             BackupList => "只读打开",
             RenameTable | RenameColumn | DropColumn | DropTable | DropIndex => "暂存修改",
             DropDependencies => "确认并暂存",
@@ -156,6 +183,7 @@ pub struct Session {
     pub objects: Vec<Object>,
     pub view: View,
     pub grid: Grid,
+    pub queryDraft: Option<String>,
     pub row: usize,
     pub col: usize,
     pub form: Option<Form>,
@@ -301,6 +329,7 @@ impl Session {
         self.original = None;
         self.db = Some(db);
         self.view = View::default();
+        self.queryDraft = None;
         self.form = None;
         self.recent.clear();
         self.clipboard.clear();
@@ -314,6 +343,7 @@ impl Session {
         self.objects = db.objects()?;
         if !self.objects.iter().any(|t| t.name == self.view.table) {
             self.view = View {
+                pageSize: self.view.pageSize,
                 table: self
                     .objects
                     .first()
@@ -346,14 +376,27 @@ impl Session {
         self.load(self.view.clone())
     }
     fn load(&mut self, v: View) -> Result<()> {
-        self.loadPage(v, None)
+        self.loadPage(v, None, None)
     }
-    fn loadPage(&mut self, mut v: View, boundary: Option<(i64, bool)>) -> Result<()> {
+    fn loadPage(
+        &mut self,
+        mut v: View,
+        boundary: Option<(i64, bool)>,
+        total: Option<usize>,
+    ) -> Result<()> {
         let db = self.db.as_mut().context("请先打开文件")?;
-        let mut grid = db.read(&v, boundary)?;
+        let mut grid = db.read(&v, boundary, total)?;
         if grid.rows.is_empty() && v.page > 0 {
-            v.page -= 1;
-            grid = db.read(&v, None)?;
+            v.page = 0;
+            grid = db.read(&v, None, None)?;
+            let last = grid.total.saturating_sub(1) / v.size();
+            if last > 0 {
+                v.page = last;
+                grid = db.read(&v, None, Some(grid.total))?;
+            }
+        }
+        if v.query.is_empty() || v.query != self.view.query {
+            self.queryDraft = None;
         }
         self.view = v;
         self.anchor = None;
@@ -366,16 +409,37 @@ impl Session {
     pub fn select(&mut self, index: usize) -> Result<()> {
         let table = self.objects.get(index).context("没有数据表")?.name.clone();
         self.load(View {
+            pageSize: self.view.pageSize,
             table,
             ..Default::default()
         })
     }
     pub fn tab(&mut self, schema: bool) -> Result<()> {
         self.load(View {
+            pageSize: self.view.pageSize,
             table: self.view.table.clone(),
             schema,
             ..Default::default()
         })
+    }
+    pub fn pageLabel(&self) -> String {
+        format!(
+            "第 {} / {} 页",
+            self.view.page + 1,
+            self.grid.total.div_ceil(self.view.size()).max(1)
+        )
+    }
+    pub fn resizePage(&mut self, size: usize) -> Result<()> {
+        ensure!(PAGE_SIZES.contains(&size), "无效的每页行数");
+        let mut v = self.view.clone();
+        v.page = (v.offset() + self.row) / size;
+        v.pageSize = Some(size);
+        let row = self.view.offset() + self.row - v.offset();
+        let col = self.col;
+        self.loadPage(v, None, Some(self.grid.total))?;
+        self.row = row.min(self.grid.rows.len().saturating_sub(1));
+        self.col = col.min(self.grid.columns.len().saturating_sub(1));
+        Ok(())
     }
     pub fn page(&mut self, next: bool) -> Result<()> {
         let mut v = self.view.clone();
@@ -400,7 +464,7 @@ impl Session {
             None
         };
         let col = self.col;
-        self.loadPage(v, boundary)?;
+        self.loadPage(v, boundary, Some(self.grid.total))?;
         self.col = col.min(self.grid.columns.len().saturating_sub(1));
         Ok(())
     }
@@ -487,7 +551,7 @@ impl Session {
             Help => {
                 return Ok(simple(
                     "快捷键",
-                    "终端可用 1–9、0 代替 F1–F10，h/j/k/l 移动，n/p 翻页。\ns 核对保存，q 退出。SQL 中 Ctrl+N 换行，Ctrl+T 格式化，Ctrl+G 补全。\nCtrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nCtrl+T  写入脚本     Ctrl+P  执行计划     Ctrl+G  BLOB\nCtrl+W  导入 CSV     Ctrl+X  导出本页 CSV    Ctrl+A  导出全表\nShift+方向键  选区    Ctrl+C / V  复制 / 粘贴    Ctrl+F  填充\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  查看备份 / 返回原库\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
+                    "终端可用 1–9、0 代替 F1–F10，h/j/k/l 移动，n/p 翻页，z 切换每页行数。\ns 核对保存，q 退出。SQL 中 Ctrl+N 换行，Ctrl+T 格式化，Ctrl+G 补全。\nCtrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nCtrl+T  写入脚本     Ctrl+P  执行计划     Ctrl+G  BLOB\nCtrl+W  导入 CSV     Ctrl+X  导出本页 CSV    Ctrl+A  导出全表\nShift+方向键  选区    Ctrl+C / V  复制 / 粘贴    Ctrl+F  填充\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  查看备份 / 返回原库\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
                 ));
             }
             Settings => {
@@ -593,7 +657,7 @@ impl Session {
                 let bytes = std::sync::Arc::new(self.blobBytes()?);
                 let mut f = field(
                     "BLOB · 十六进制",
-                    &crate::editing::dump(&bytes, 0, 16),
+                    &crate::editing::dump(&bytes, 0, 16, PAGE_SIZES[0]),
                     "操作编号",
                     "1",
                 );
@@ -806,7 +870,9 @@ impl Session {
                 "SQL 查询",
                 "每次一条只读查询。F3 补全，Ctrl+L 查看最近查询。",
                 "SQL",
-                &if let Some(sql) = self.recent.first() {
+                &if let Some(sql) = &self.queryDraft {
+                    sql.clone()
+                } else if let Some(sql) = self.recent.first() {
                     sql.clone()
                 } else if self.view.table.is_empty() {
                     "SELECT name, type FROM sqlite_schema".into()
@@ -1259,6 +1325,7 @@ impl Session {
             }
             Query | Filter | Plan => {
                 let mut v = View {
+                    pageSize: self.view.pageSize,
                     table: self.view.table.clone(),
                     ..Default::default()
                 };
@@ -1272,6 +1339,7 @@ impl Session {
                     v.query = f.value(0).into();
                 }
                 self.load(v)?;
+                self.queryDraft = None;
                 if f.action == Query && self.view.query.len() <= 64 * 1024 {
                     self.recent.retain(|q| q != &self.view.query);
                     self.recent.insert(0, self.view.query.clone());

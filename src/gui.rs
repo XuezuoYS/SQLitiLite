@@ -1,5 +1,5 @@
 use crate::{
-    database::{Mode, PAGE, clean, preview},
+    database::{Mode, PAGE_SIZES, clean, preview},
     session::{Action, Session},
 };
 use Action::*;
@@ -441,7 +441,15 @@ impl Workspace {
             if a == BackupList && s.backupOnly() && !s.hasOriginal() {
                 continue;
             }
-            let res = hit(ui, boxAt(15., y - 15., side - 30., 30.), label);
+            let res = hit(
+                ui,
+                boxAt(15., y - 15., side - 30., 30.),
+                if a == BackupList {
+                    "sidebarBackup"
+                } else {
+                    label
+                },
+            );
             text(
                 &p,
                 24.,
@@ -588,6 +596,13 @@ impl Workspace {
             24.,
             INK,
         );
+        if !s.view.query.is_empty()
+            && s.queryDraft
+                .as_ref()
+                .is_some_and(|sql| sql != &s.view.query)
+        {
+            text(&p, l + 116., 94., "SQL 已修改，尚未运行", 14., MUTED);
+        }
         for (i, (t, a)) in [
             ("新建表", Table),
             ("追加列", Column),
@@ -714,78 +729,88 @@ impl Workspace {
             }
         }
         line(&p, l, 160., end, 160., LINE);
-        let canCopy = mode != Mode::Read && s.grid.ordinary && !s.grid.rows.is_empty();
-        let reserved = if canCopy { 338. } else { 259. };
-        let filter = boxAt(l, 175., (end - l - reserved).min(345.), 34.);
-        fill(&p, filter, 6, SURFACE);
-        border(&p, filter, 6, LINE);
-        p.circle_stroke(pos2(l + 16., 190.), 5., (1.5, MUTED));
-        line(&p, l + 20., 194., l + 25., 199., MUTED);
-        let summary = s.view.summary();
-        clip(
-            &p,
-            filter.with_min_x(l + 34.),
-            if summary.is_empty() {
-                "筛选当前表    F3"
-            } else {
-                &summary
-            },
-            14.,
-            MUTED,
-        );
-        if hit(ui, filter, "filter").clicked() {
-            s.ask(Filter)
-        }
-        if s.backupOnly()
-            && button(
-                ui,
-                boxAt(end - 114., 175., 114., 34.),
-                "导出本页 CSV",
-                false,
-            )
-        {
-            s.ask(CsvExport);
-        }
-        if canCopy && button(ui, boxAt(end - 310., 175., 73., 34.), "复制行", false) {
-            s.ask(Duplicate)
-        }
-        for (i, (t, a)) in [
-            ("＋ 新增", Insert),
-            (
-                if s.cellAction() == Inspect {
-                    "查看"
+        let gridTop = if !s.view.query.is_empty() {
+            let height = (h * 0.18).clamp(96., 186.);
+            queryEditor(ui, s, boxAt(l, 172., end - l, height));
+            if s.job.is_some() {
+                return;
+            }
+            184. + height
+        } else {
+            let canCopy = mode != Mode::Read && s.grid.ordinary && !s.grid.rows.is_empty();
+            let reserved = if canCopy { 338. } else { 259. };
+            let filter = boxAt(l, 175., (end - l - reserved).min(345.), 34.);
+            fill(&p, filter, 6, SURFACE);
+            border(&p, filter, 6, LINE);
+            p.circle_stroke(pos2(l + 16., 190.), 5., (1.5, MUTED));
+            line(&p, l + 20., 194., l + 25., 199., MUTED);
+            let summary = s.view.summary();
+            clip(
+                &p,
+                filter.with_min_x(l + 34.),
+                if summary.is_empty() {
+                    "筛选当前表    F3"
                 } else {
-                    "编辑"
+                    &summary
                 },
-                s.cellAction(),
-            ),
-            ("删除", Delete),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if s.backupOnly() && a != Inspect {
-                continue;
+                14.,
+                MUTED,
+            );
+            if hit(ui, filter, "filter").clicked() {
+                s.ask(Filter)
             }
-            if button(
-                ui,
-                boxAt(
-                    if s.backupOnly() {
-                        end - 195.
+            if s.backupOnly()
+                && button(
+                    ui,
+                    boxAt(end - 114., 175., 114., 34.),
+                    "导出本页 CSV",
+                    false,
+                )
+            {
+                s.ask(CsvExport);
+            }
+            if canCopy && button(ui, boxAt(end - 310., 175., 73., 34.), "复制行", false) {
+                s.ask(Duplicate)
+            }
+            for (i, (t, a)) in [
+                ("＋ 新增", Insert),
+                (
+                    if s.cellAction() == Inspect {
+                        "查看"
                     } else {
-                        end - 231. + i as f32 * 79.
+                        "编辑"
                     },
-                    175.,
-                    73.,
-                    34.,
+                    s.cellAction(),
                 ),
-                t,
-                false,
-            ) {
-                s.ask(a)
+                ("删除", Delete),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if s.backupOnly() && a != Inspect {
+                    continue;
+                }
+                if button(
+                    ui,
+                    boxAt(
+                        if s.backupOnly() {
+                            end - 195.
+                        } else {
+                            end - 231. + i as f32 * 79.
+                        },
+                        175.,
+                        73.,
+                        34.,
+                    ),
+                    t,
+                    false,
+                ) {
+                    s.ask(a)
+                }
             }
-        }
-        let gridRect = boxAt(l, 224., end - l, h - 316.);
+            224.
+        };
+        let gridRect = boxAt(l, gridTop, end - l, h - gridTop - 92.);
         border(&p, gridRect, 6, LINE);
         let mut gridUi = ui.new_child(UiBuilder::new().max_rect(gridRect.shrink(1.)));
         gridUi.set_clip_rect(gridRect.shrink(1.));
@@ -852,7 +877,7 @@ impl Workspace {
                     centered(
                         &p,
                         number,
-                        &format!("{}{}", s.rowMark(i), s.view.page * PAGE + i + 1),
+                        &format!("{}{}", s.rowMark(i), s.view.offset() + i + 1),
                         13.,
                         MUTED,
                     );
@@ -945,31 +970,107 @@ impl Workspace {
             centered(&p, gridRect, "暂无数据", 16., MUTED)
         }
         let y = h - 61.;
-        text(
+        let label = s.pageLabel();
+        let labelWidth = p
+            .layout_no_wrap(label.clone(), FontId::proportional(14.), INK)
+            .size()
+            .x
+            .max(92.)
+            + 16.;
+        let prev = end - 136. - labelWidth;
+        clip(
             &p,
-            l,
-            y,
-            &format!(
-                "本页 {} 行    ·    {} 列",
-                s.grid.rows.len(),
-                s.grid.columns.len()
-            ),
+            boxAt(l, y - 15., prev - l - 144., 30.),
+            &format!("共 {} 行    ·    {} 列", s.grid.total, s.grid.columns.len()),
             14.,
             MUTED,
         );
-        if button(ui, boxAt(end - 217., y - 15., 68., 30.), "上一页", false) {
+        let mut size = s.view.size();
+        ui.scope_builder(
+            UiBuilder::new().max_rect(boxAt(prev - 132., y - 13., 122., 30.)),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 26.;
+                pageSizePicker(ui, &mut size);
+            },
+        );
+        if size != s.view.size() {
+            self.reveal = true;
+            s.browse(move |a| a.resizePage(size));
+            return;
+        }
+        if button(ui, boxAt(prev, y - 15., 68., 30.), "上一页", false) && s.view.page > 0 {
             s.browse(|a| a.page(false))
         }
         centered(
             &p,
-            boxAt(end - 148., y - 15., 80., 30.),
-            &format!("第 {} 页", s.view.page + 1),
+            boxAt(prev + 68., y - 15., labelWidth, 30.),
+            &label,
             14.,
             INK,
         );
-        if button(ui, boxAt(end - 68., y - 15., 68., 30.), "下一页", false) {
+        if button(ui, boxAt(end - 68., y - 15., 68., 30.), "下一页", false) && s.grid.more {
             s.browse(|a| a.page(true))
         }
+    }
+}
+
+fn pageSizePicker(ui: &mut Ui, size: &mut usize) {
+    ComboBox::from_id_salt("pageSize")
+        .width(116.)
+        .selected_text(format!("每页 {size} 行"))
+        .show_ui(ui, |ui| {
+            for n in PAGE_SIZES {
+                ui.selectable_value(size, n, format!("每页 {n} 行"));
+            }
+        });
+}
+
+fn queryEditor(ui: &mut Ui, s: &mut Session, rect: Rect) {
+    let editor = rect.with_max_x(rect.right() - 130.);
+    fill(ui.painter(), editor, 6, SURFACE);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(editor.shrink(6.)));
+    child.set_clip_rect(editor.shrink(2.));
+    let id = ui.scope_id().with("resultSql");
+    let runKey = s.form.is_none()
+        && ui.memory(|m| m.has_focus(id))
+        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+    let sql = s.queryDraft.get_or_insert_with(|| s.view.query.clone());
+    let response = ScrollArea::vertical()
+        .id_salt("resultEditor")
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            let mut layouter = sqlLayout;
+            ui.add(
+                TextEdit::multiline(sql)
+                    .id(id)
+                    .code_editor()
+                    .layouter(&mut layouter)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .background_color(SURFACE),
+            )
+        })
+        .inner;
+    border(
+        ui.painter(),
+        editor,
+        6,
+        if response.has_focus() { ACCENT } else { LINE },
+    );
+    let action = |i: f32| boxAt(editor.right() + 10., rect.top() + i * 33., 120., 29.);
+    if button(ui, action(0.), "运行 Ctrl+Enter", true) || runKey {
+        s.runDraft();
+    } else if button(ui, action(1.), "格式化 SQL", false)
+        || (response.has_focus() && ui.input(|i| i.key_pressed(Key::F4)))
+    {
+        s.run(|a| {
+            a.queryDraft = Some(crate::sql::formatSql(
+                a.queryDraft.as_deref().unwrap_or_default(),
+            )?);
+            Ok(())
+        });
+    } else if button(ui, action(2.), "查看单元格", false) {
+        s.ask(Inspect);
     }
 }
 
@@ -1091,15 +1192,22 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             .inner_margin(12)
                             .show(ui, |ui| {
                                 ui.set_width(433.);
-                                ui.label(
-                                    RichText::new(&f.note)
-                                        .monospace()
-                                        .size(if f.action == Blob { 12. } else { 14. })
-                                        .color(INK),
-                                );
+                                let note = RichText::new(&f.note).monospace().color(INK);
+                                if f.action == Blob {
+                                    ScrollArea::vertical().id_salt(("hex", f.offset, f.blobLines))
+                                        .max_height((ctx.content_rect().height() - 410.).max(90.))
+                                        .show(ui, |ui| { ui.label(note.size(12.)); });
+                                } else {
+                                    ui.label(note.size(14.));
+                                }
                             });
                         if f.action == Blob {
                             ui.horizontal(|ui| {
+                                let mut lines = f.blobLines;
+                                pageSizePicker(ui, &mut lines);
+                                if lines != f.blobLines {
+                                    f.resizeBlob(lines, 16);
+                                }
                                 if ui.button("上一页").clicked() {
                                     f.blobPage(false, 16);
                                 }
@@ -1414,7 +1522,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             .fill(if danger { RED } else { ACCENT }),
                     )
                     .clicked();
-                cancel = ui
+                cancel = !f.closeOnly() && ui
                     .add_sized([84., 36.], Button::new(RichText::new("取消").size(15.)))
                     .clicked();
                 if f.action == Query {
@@ -1696,6 +1804,41 @@ mod tests {
         assert_eq!(app.s.grid.columns[1].name, "clientId");
     }
     #[test]
+    fn pinnedQuery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES(1),(2)")
+            .unwrap();
+        let mut app = Workspace {
+            s: Session::new(Some(path)),
+            find: String::new(),
+            reveal: false,
+        };
+        let ctx = Context::default();
+        fonts(&ctx);
+        app.s.ask(Query);
+        app.s.submit();
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.s.queryDraft.as_deref(), Some(app.s.view.query.as_str()));
+        app.s.queryDraft = Some("SELECT 42".into());
+        click(&ctx, &mut app, pos2(1070., 185.));
+        assert_eq!(app.s.view.query, "SELECT 42");
+        assert_eq!(app.s.grid.rows.len(), 1);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, pos2(300., 191.));
+        app.s.queryDraft = Some("SELECT 43".into());
+        key(&ctx, &mut app, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(app.s.view.query, "SELECT 43");
+        app.s.queryDraft = Some("SELECT FROM".into());
+        click(&ctx, &mut app, pos2(1070., 185.));
+        assert!(!app.s.error.is_empty());
+        assert!(app.s.form.is_none());
+        assert_eq!(app.s.view.query, "SELECT 43");
+        assert_eq!(app.s.queryDraft.as_deref(), Some("SELECT FROM"));
+    }
+    #[test]
     fn guiSqlAndFilter() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
@@ -1829,5 +1972,12 @@ mod tests {
         click(&ctx, &mut app, pos2(1080., 31.));
         assert!(!app.s.backupOnly());
         assert_eq!(read(), "abcx");
+        let sidebar = pos2(68., 625.);
+        click(&ctx, &mut app, sidebar);
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.s.hasOriginal());
+        click(&ctx, &mut app, sidebar);
+        assert!(!app.s.backupOnly());
+        assert_eq!(app.s.mode(), Mode::Safe);
     }
 }
