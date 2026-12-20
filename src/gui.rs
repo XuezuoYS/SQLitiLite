@@ -1043,6 +1043,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
             | CsvExport
             | CsvTable
             | CsvPreview
+            | DropDependencies
             | Fill
             | Settings
             | Filter
@@ -1403,6 +1404,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
                         | Confirm
                         | DropTable
                         | DropColumn
+                        | DropDependencies
                         | DropIndex
                 );
                 submit = ui
@@ -1664,6 +1666,34 @@ mod tests {
         assert!(app.s.view.sort.is_empty());
         click(&ctx, &mut app, pos2(832., 370.));
         assert_eq!(app.s.view.sort, vec![("name".into(), true)]);
+    }
+    #[test]
+    fn guiDropColumnConfirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE messages(id INTEGER PRIMARY KEY,userName TEXT,clientId TEXT,UNIQUE(userName,clientId));
+             INSERT INTO messages VALUES(1,'a','b')").unwrap();
+        let mut app = Workspace {
+            s: Session::new(Some(path)),
+            find: String::new(),
+            reveal: false,
+        };
+        let ctx = Context::default();
+        fonts(&ctx);
+        app.s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+        app.s.col = 1;
+        app.s.ask(DropColumn);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        key(&ctx, &mut app, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(app.s.form.as_ref().unwrap().action, DropDependencies);
+        assert_eq!(app.s.pending(), 0);
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.s.form.is_none(), "{}", app.s.error);
+        assert_eq!(app.s.pending(), 1);
+        assert_eq!(app.s.grid.columns[1].name, "clientId");
     }
     #[test]
     fn guiSqlAndFilter() {

@@ -2,6 +2,7 @@
 mod backup;
 mod csv;
 mod database;
+mod dropColumn;
 mod editing;
 mod gui;
 mod safety;

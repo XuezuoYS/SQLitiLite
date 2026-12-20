@@ -32,6 +32,7 @@ pub enum Action {
     RenameColumn,
     DropTable,
     DropColumn,
+    DropDependencies,
     DropIndex,
     BackupList,
     Insert,
@@ -53,6 +54,7 @@ pub struct Form {
     pub scope: Option<crate::csv::Scope>,
     pub bytes: Option<std::sync::Arc<Vec<u8>>>,
     target: Option<PathBuf>,
+    dropName: Option<String>,
     pub choices: Vec<String>,
     sources: Vec<(PathBuf, String)>,
 
@@ -70,6 +72,7 @@ impl Form {
             scope: None,
             bytes: None,
             target: None,
+            dropName: None,
             choices: Vec::new(),
             sources: Vec::new(),
 
@@ -127,6 +130,7 @@ impl Form {
             Structure if !self.choices.is_empty() => "下一步",
             BackupList => "只读打开",
             RenameTable | RenameColumn | DropColumn | DropTable | DropIndex => "暂存修改",
+            DropDependencies => "确认并暂存",
             Confirm => "确认写入",
             Edit | Insert | Delete | Table | Column | Index | Write => "暂存修改",
             Quit => "放弃并退出",
@@ -317,6 +321,24 @@ impl Session {
                     .unwrap_or_default(),
                 ..Default::default()
             };
+        }
+        // A schema edit or undo can invalidate an otherwise valid data view.
+        if !self.view.table.is_empty()
+            && self.view.query.is_empty()
+            && !self.view.schema
+            && (!self.view.sort.is_empty() || !self.view.condition.is_empty())
+        {
+            let columns = db.columns(&self.view.table)?;
+            if self.view.validateOrder(&columns).is_err() {
+                self.view
+                    .sort
+                    .retain(|(name, _)| columns.iter().any(|c| c.name == *name));
+                self.view.page = 0;
+            }
+            if self.view.whereClause(&columns).is_err() {
+                self.view.condition.clear();
+                self.view.page = 0;
+            }
         }
         self.grid = Grid::default();
         self.row = 0;
@@ -697,13 +719,22 @@ impl Session {
                     } else {
                         "删除列"
                     },
-                    "删除列会丢失该列的所有数据。改名会影响依赖原列名的程序。",
+                    if a == RenameColumn {
+                        "改名会影响依赖原列名的程序。"
+                    } else {
+                        "删除列会丢失该列的所有数据。如需移除关联约束或索引，会先请你核对。"
+                    },
                     "原列名",
                     if self.grid.ordinary {
                         self.grid
                             .columns
                             .get(self.col)
                             .map_or("", |c| c.name.as_str())
+                    } else if self.view.schema {
+                        match self.grid.rows.get(self.row).and_then(|r| r.first()) {
+                            Some(Value::Text(name)) => name,
+                            _ => "",
+                        }
                     } else {
                         ""
                     },
@@ -1265,7 +1296,21 @@ impl Session {
                 self.refresh()?
             }
             _ => {
-                let op = self.operation(f)?;
+                let op = if matches!(f.action, DropColumn | DropDependencies) {
+                    let name = f.dropName.as_deref().unwrap_or_else(|| f.value(0));
+                    let (op, confirm) = db.dropColumn(&self.view.table, name)?;
+                    if f.action == DropDependencies {
+                        ensure!(f.note == op.title, "依赖已变化，请重新核对");
+                    } else if confirm {
+                        let mut next = Form::new(DropDependencies, "核对删除范围", &op.title);
+                        next.dropName = Some(name.to_owned());
+                        self.form = Some(next);
+                        return Ok(());
+                    }
+                    op
+                } else {
+                    self.operation(f)?
+                };
                 self.db.as_mut().unwrap().stage(op)?;
                 self.view.query.clear();
                 let (row, col) = (self.row, self.col);
@@ -1359,7 +1404,6 @@ impl Session {
                         validName(f.value(0))?,
                         validName(f.value(1))?
                     ),
-                    DropColumn => format!("ALTER TABLE {t} DROP COLUMN {}", validName(f.value(0))?),
                     DropTable => {
                         ensure!(f.value(0) == self.view.table, "表名不匹配");
                         format!("DROP TABLE {t}")
@@ -1454,7 +1498,7 @@ impl Session {
                 };
                 let kind = if matches!(
                     f.action,
-                    Write | RenameTable | RenameColumn | DropTable | DropColumn | DropIndex
+                    Write | RenameTable | RenameColumn | DropTable | DropIndex
                 ) {
                     Kind::Raw
                 } else if f.action == Column {

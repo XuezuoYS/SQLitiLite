@@ -1680,3 +1680,155 @@ fn csvStreamMatchesPage() {
         db.execute_batch("DELETE FROM t").unwrap();
     }
 }
+
+fn dropFixture(sql: &str) -> (TempDir, Session) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+    let mut s = Session::new(Some(path));
+    ok(&s);
+    s.db.as_mut().unwrap().switch(Mode::Full).unwrap();
+    s.col = 1;
+    (dir, s)
+}
+
+#[test]
+fn dropColumnWithConstraints() -> anyhow::Result<()> {
+    let (dir, mut s) = dropFixture(
+        "CREATE TABLE messages(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        userName TEXT NOT NULL CHECK(length(trim(userName))>0),
+        clientMessageId TEXT NOT NULL, roomId INTEGER, replyToId INTEGER,
+        content TEXT DEFAULT 'userName,)',
+        UNIQUE(userName,clientMessageId), UNIQUE(roomId,id),
+        FOREIGN KEY(roomId,replyToId) REFERENCES messages(roomId,id),
+        CONSTRAINT valid CHECK(userName <> content),
+        CHECK(replyToId IS NULL OR replyToId < id)
+    ) STRICT;
+    CREATE INDEX byDay ON messages(roomId,substr(content,1,10),id);
+    CREATE INDEX byName ON messages(lower(userName)) WHERE roomId>0;
+    INSERT INTO messages VALUES(1,'a','x',1,NULL,'hello'),(4,'b','x',1,1,'world');
+    UPDATE sqlite_sequence SET seq=99;",
+    );
+    s.view.condition = "userName = 'a'".into();
+    s.view.sort = vec![("userName".into(), true), ("id".into(), false)];
+    s.ask(DropColumn);
+    s.submit();
+    ok(&s);
+    let f = s.form.as_ref().unwrap();
+    assert_eq!(f.action, DropDependencies);
+    for key in [
+        "UNIQUE(userName,clientMessageId)",
+        "CONSTRAINT valid",
+        "byName",
+    ] {
+        assert!(f.note.contains(key));
+    }
+    assert!(!f.note.contains("byDay"));
+    s.cancel();
+    assert_eq!(s.pending(), 0);
+    s.ask(DropColumn);
+    s.submit();
+    s.submit();
+    ok(&s);
+    assert_eq!(s.pending(), 1);
+    assert!(s.view.condition.is_empty());
+    assert_eq!(s.view.sort, vec![("id".into(), false)]);
+    assert_eq!(s.grid.rows.len(), 2);
+    assert_eq!(s.grid.columns.len(), 5);
+    s.history(false)?;
+    assert_eq!(s.grid.columns.len(), 6);
+    s.history(true)?;
+    let path = dir.path().join("test.db");
+    Connection::open(&path)?.prepare("SELECT userName FROM messages")?;
+    check(&mut s);
+    s.submit();
+    ok(&s);
+    drop(s);
+    Connection::open(dir.path().join("test.db.bak1"))?.prepare("SELECT userName FROM messages")?;
+    let db = Connection::open(path)?;
+    crate::safety::foreignKeys(&db)?;
+    assert!(db.prepare("SELECT userName FROM messages").is_err());
+    db.prepare("SELECT * FROM messages INDEXED BY byDay")?;
+    assert!(
+        db.prepare("SELECT * FROM messages INDEXED BY byName")
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT content FROM messages WHERE id=4 AND replyToId=1",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "world"
+    );
+    assert_eq!(
+        db.query_row(
+            "INSERT INTO messages(clientMessageId) VALUES('x') RETURNING id",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        100
+    );
+    assert!(
+        db.execute(
+            "INSERT INTO messages(clientMessageId,replyToId) VALUES('x',999)",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "INSERT INTO messages(clientMessageId,roomId) VALUES('x','bad')",
+            []
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn dropColumnBlocksDependencies() {
+    for (sql, reason) in [
+        ("CREATE TABLE a(id, v, gen AS (v+1))", "其他列"),
+        (
+            "CREATE TABLE a(id, v UNIQUE); CREATE TABLE b(f REFERENCES a(v))",
+            "外键",
+        ),
+        (
+            "CREATE TABLE a(id, v UNIQUE); CREATE TRIGGER audit AFTER DELETE ON a BEGIN SELECT old.v; END",
+            "audit",
+        ),
+        (
+            "CREATE TABLE a(id, v); CREATE VIEW listed AS SELECT v FROM a",
+            "listed",
+        ),
+        ("CREATE TABLE a(id, v PRIMARY KEY)", "主键"),
+    ] {
+        let (_dir, mut s) = dropFixture(sql);
+        s.ask(DropColumn);
+        s.submit();
+        assert!(s.error.contains(reason), "{}", s.error);
+        assert_eq!(s.pending(), 0);
+    }
+}
+
+#[test]
+fn dropColumnWithPartialIndex() -> anyhow::Result<()> {
+    let (_dir, mut s) = dropFixture(
+        "CREATE TABLE a(id,v);CREATE INDEX partial ON a(id) WHERE v IS NOT NULL; INSERT INTO a(rowid,id,v) VALUES(42,3,5)",
+    );
+    s.tab(true)?;
+    s.row = 1;
+    s.ask(DropColumn);
+    assert_eq!(s.form.as_ref().unwrap().fields[0].1, "v");
+    s.submit();
+    ok(&s);
+    assert!(s.form.as_ref().unwrap().note.contains("partial"));
+    s.submit();
+    ok(&s);
+    s.tab(false)?;
+    assert_eq!(s.grid.columns.len(), 1);
+    assert_eq!(display(&s.grid.keys[0][0]), "42");
+    Ok(())
+}

@@ -594,6 +594,21 @@ impl Database {
         self.unchanged()?;
         Ok(bytes)
     }
+    pub fn columns(&self, table: &str) -> Result<Vec<Column>> {
+        let mut stmt = self.db().prepare(
+            "SELECT name,type,pk,hidden FROM pragma_table_xinfo(?) WHERE hidden!=1 ORDER BY cid",
+        )?;
+        Ok(stmt
+            .query_map([table], |r| {
+                Ok(Column {
+                    name: r.get(0)?,
+                    kind: r.get(1)?,
+                    pk: r.get::<_, i64>(2)? > 0,
+                    generated: r.get::<_, i64>(3)? > 0,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn read(&mut self, v: &View, boundary: Option<(i64, bool)>) -> Result<Grid> {
         if !v.query.is_empty() {
             let db = self.shadow.as_mut().unwrap_or(&mut self.source);
@@ -614,19 +629,7 @@ impl Database {
                 v.page * PAGE,
             );
         }
-        let mut stmt = db.prepare(
-            "SELECT name,type,pk,hidden FROM pragma_table_xinfo(?) WHERE hidden!=1 ORDER BY cid",
-        )?;
-        let columns: Vec<Column> = stmt
-            .query_map([&v.table], |r| {
-                Ok(Column {
-                    name: r.get(0)?,
-                    kind: r.get(1)?,
-                    pk: r.get::<_, i64>(2)? > 0,
-                    generated: r.get::<_, i64>(3)? > 0,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let columns = self.columns(&v.table)?;
         ensure!(!columns.is_empty(), "没有可显示的列");
         let (kind, wr): (String, bool) = db.query_row(
             "SELECT type,wr FROM pragma_table_list WHERE schema='main' AND name=?",

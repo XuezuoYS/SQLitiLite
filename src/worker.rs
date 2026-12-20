@@ -112,8 +112,10 @@ impl Session {
             }
             BackupList => self.background("正在核验并打开只读备份", false, Session::submit),
             Edit | Insert | Delete | Write | Script | Fill | Paste | BlobImport | CsvPreview
-            | Column | Table | Index | RenameColumn | RenameTable | DropColumn | DropTable
-            | DropIndex => self.background("正在暂存修改", false, Session::submit),
+            | Column | Table | Index | RenameColumn | RenameTable | DropColumn
+            | DropDependencies | DropTable | DropIndex => {
+                self.background("正在暂存修改", false, Session::submit)
+            }
             _ => self.submit(),
         }
     }
