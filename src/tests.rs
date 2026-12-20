@@ -544,6 +544,29 @@ fn saveAndRotate() {
     assert_eq!(read(&d, "test.db.bak"), "d")
 }
 #[test]
+fn onlyFinalConfirmationWrites() {
+    for mode in [Mode::Safe, Mode::Full] {
+        let (dir, mut s) = fixture();
+        let path = dir.path().join("test.db");
+        let original = std::fs::read(&path).unwrap();
+        assert!(s.db.as_ref().unwrap().mode == Mode::Read);
+        s.db.as_mut().unwrap().switch(mode).unwrap();
+        edit(&mut s, "confirmed");
+        check(&mut s);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        s.cancel();
+        assert_eq!(s.pending(), 1);
+        check(&mut s);
+        s.submit();
+        ok(&s);
+        assert_eq!(read(&dir, "test.db"), "confirmed");
+        assert_eq!(read(&dir, "test.db.bak1"), "old");
+        s.open(&path).unwrap();
+        assert!(s.db.as_ref().unwrap().mode == Mode::Read);
+    }
+}
+#[test]
 fn cancelAndUndo() {
     let (d, mut s) = fixture();
     safe(&mut s);

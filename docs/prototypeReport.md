@@ -2,7 +2,7 @@
 
 2026-12-19，Windows x64。建议先用 **egui + eframe（Glow）** 开发 GUI，用 **Crossterm** 处理终端事件，下一阶段再验证 Ratatui 的布局与表格。两种界面共用数据库会话、编辑记录和保存流程，最终合为一个 `sblitilite`。不提供 CLI 子命令。
 
-本次测的是两个可运行的 Rust 原型。各自的 EXE 同时包含 GUI、TUI 和 SQLite。两个入口都做了翻页、暂存示例值和撤销测试。完整编辑器仍待开发。
+当时测的是两个 Rust 原型。各自的 EXE 同时包含 GUI、TUI 和 SQLite。两个入口都做了翻页、暂存示例值和撤销测试。当前版本的验证结果见[发布核对记录](releaseChecks.md)。
 
 ## 选型依据
 
