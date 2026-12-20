@@ -857,9 +857,19 @@ fn terminalLayouts() {
     safe(&mut s);
     s.col = 1;
     s.grid.rows[0][1] = rusqlite::types::Value::Blob(vec![42; 77]);
-    for (w, h) in [(59, 8), (60, 16), (80, 24), (125, 36)] {
+    for (w, h) in [
+        (47, 16),
+        (48, 16),
+        (49, 17),
+        (59, 8),
+        (60, 16),
+        (80, 24),
+        (125, 36),
+    ] {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        for a in [Help, Switch, Query, Settings, Table, Blob, Paste, Plan] {
+        for a in [
+            Help, Switch, Query, Settings, Table, Blob, Paste, Plan, Filter, CsvTable,
+        ] {
             s.ask(a);
             t.draw(|f| crate::tui::draw(f, &s, true, 0)).unwrap();
             s.cancel()

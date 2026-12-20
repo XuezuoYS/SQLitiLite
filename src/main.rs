@@ -8,13 +8,17 @@ mod safety;
 mod session;
 mod settings;
 mod sql;
+mod terminalInput;
 mod tui;
 mod worker;
 use anyhow::{Result, ensure};
-fn main() -> Result<()> {
-    let mut terminal = ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
+fn remoteTerminal() -> bool {
+    ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
         .iter()
         .any(|key| std::env::var_os(key).is_some())
+}
+fn main() -> Result<()> {
+    let mut terminal = remoteTerminal()
         || (cfg!(target_os = "linux")
             && std::env::var_os("DISPLAY").is_none()
             && std::env::var_os("WAYLAND_DISPLAY").is_none());

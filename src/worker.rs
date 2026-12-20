@@ -12,6 +12,7 @@ pub struct Job {
     interrupt: Option<rusqlite::InterruptHandle>,
     pub label: &'static str,
     cancelled: bool,
+    pub navigation: bool,
 }
 impl Job {
     pub fn cancellable(&self) -> bool {
@@ -60,6 +61,7 @@ impl Session {
                     interrupt,
                     label,
                     cancelled: false,
+                    navigation: false,
                 });
             }
             Err(e) => self.error = e.to_string(),
@@ -92,7 +94,10 @@ impl Session {
         false
     }
     pub fn browse(&mut self, f: impl FnOnce(&mut Self) -> Result<()> + Send + 'static) {
-        self.background("正在读取数据", true, move |s| s.run(f))
+        self.background("正在读取数据", true, move |s| s.run(f));
+        if let Some(job) = &mut self.job {
+            job.navigation = true;
+        }
     }
     pub fn submitInteractive(&mut self) {
         let Some(f) = self.form.as_ref() else { return };

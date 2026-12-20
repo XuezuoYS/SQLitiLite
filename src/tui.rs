@@ -1,6 +1,7 @@
 use crate::{
     database::{Mode, PAGE, clean, preview},
     session::{Action, Session},
+    terminalInput::{Pending, navigation, workspaceKey},
 };
 use Action::*;
 use anyhow::{Result, ensure};
@@ -13,6 +14,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Paragraph, Wrap},
 };
 use std::io::{IsTerminal, stdin, stdout};
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 const BG: Color = Color::Rgb(15, 25, 37);
 const BAR: Color = Color::Rgb(25, 40, 56);
@@ -42,17 +44,87 @@ fn keys(f: &mut Frame, r: Rect, pairs: &[(&str, &str)]) {
     }
     f.render_widget(Paragraph::new(Line::from(spans)).bg(BAR), r)
 }
+const MIN_WIDTH: u16 = 48;
+const MIN_HEIGHT: u16 = 16;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Palette {
+    Full,
+    Basic,
+    Mono,
+}
+fn palette() -> Palette {
+    static PALETTE: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+    *PALETTE.get_or_init(|| {
+        if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            Palette::Mono
+        } else if crate::remoteTerminal()
+            && !matches!(
+                std::env::var("COLORTERM").as_deref(),
+                Ok("truecolor" | "24bit")
+            )
+        {
+            Palette::Basic
+        } else {
+            Palette::Full
+        }
+    })
+}
+fn adaptColors(f: &mut Frame, palette: Palette) {
+    if palette == Palette::Full {
+        return;
+    }
+    for cell in &mut f.buffer_mut().content {
+        if palette == Palette::Mono {
+            if cell.bg == MINT || cell.fg == WARN {
+                cell.modifier.insert(ratatui::style::Modifier::REVERSED);
+            }
+            cell.bg = Color::Reset;
+            cell.fg = Color::Reset;
+        } else {
+            cell.fg = match cell.fg {
+                MINT => Color::LightCyan,
+                WARN => Color::LightRed,
+                BG => Color::Black,
+                DIM => Color::Gray,
+                Color::Rgb(255, 202, 133) => Color::LightYellow,
+                Color::Rgb(209, 167, 255) => Color::LightMagenta,
+                Color::Rgb(134, 201, 255) => Color::LightBlue,
+                Color::Reset => Color::Reset,
+                _ => Color::White,
+            };
+            cell.bg = match cell.bg {
+                ACTIVE => Color::Blue,
+                MINT => Color::LightCyan,
+                BAR => Color::DarkGray,
+                Color::Reset => Color::Reset,
+                _ => Color::Black,
+            };
+        }
+    }
+}
+fn tooSmall(r: Rect) -> bool {
+    r.width < MIN_WIDTH || r.height < MIN_HEIGHT
+}
 pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
+    render(f, s, side, cursor);
+    adaptColors(f, palette())
+}
+fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     let area = f.area();
     let (w, h) = (area.width, area.height);
     paint(f, area, BG);
-    if w < 60 || h < 16 {
-        label(f, 0, 0, w, "请将终端扩大至 60 × 16", style(WARN, BG));
+    if tooSmall(area) {
+        label(f, 0, 0, w, "48×16  请扩大终端，操作已暂停", style(WARN, BG));
         return;
     }
     paint(f, Rect::new(0, 0, w, 3), BAR);
-    label(f, 2, 1, 17, "◆ SQLitiLite", style(MINT, BAR).bold());
-    label(f, 20, 1, w - 48, &s.name(), style(LIGHT, BAR).bold());
+    if w >= 64 {
+        label(f, 2, 1, 17, "◆ SQLitiLite", style(MINT, BAR).bold());
+        label(f, 20, 1, w - 48, &s.name(), style(LIGHT, BAR).bold());
+    } else {
+        label(f, 1, 1, w - 28, &s.name(), style(LIGHT, BAR).bold());
+    }
     let mode = s.mode();
     label(
         f,
@@ -71,7 +143,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
     } else if w >= 90 {
         23
     } else if side {
-        20
+        20.min(w - 36)
     } else {
         0
     };
@@ -204,7 +276,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         paint(f, Rect::new(l, 6, width, 1), BAR);
         label(f, l + 1, 6, 5, "#", style(DIM, BAR));
         let rows = (h - 12) as usize;
-        let mono = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let mono = palette() == Palette::Mono;
         let first = s.row.saturating_sub(rows - 1);
         for (n, _) in s.grid.rows.iter().skip(first).take(rows).enumerate() {
             let y = 7 + n as u16;
@@ -343,7 +415,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 h - 4,
                 width - 1,
                 &format!(
-                    "本页 {} 行   /   {} 列    ·    保留 {} 代备份",
+                    "本页 {} 行 / {} 列   保留 {} 代备份",
                     s.grid.rows.len(),
                     s.grid.columns.len(),
                     s.backups
@@ -383,7 +455,35 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         style(if s.error.is_empty() { DIM } else { WARN }, BG),
     );
     paint(f, Rect::new(0, h - 2, w, 2), BAR);
-    if s.db.is_none() {
+    if w < 90 && s.db.is_some() {
+        keys(
+            f,
+            Rect::new(0, h - 2, w, 1),
+            &[
+                ("?", "帮助"),
+                if s.backupOnly() {
+                    ("^O", "打开")
+                } else {
+                    ("2", "模式")
+                },
+                ("/", "筛选"),
+                ("6", "SQL"),
+                ("q", "退出"),
+            ],
+        );
+        label(
+            f,
+            1,
+            h - 1,
+            w - 2,
+            if s.mode() == Mode::Read {
+                "Tab 对象   n/p 翻页   Enter 查看"
+            } else {
+                "Tab 对象   n/p 翻页   Enter 编辑   s 核对"
+            },
+            style(DIM, BAR),
+        );
+    } else if s.db.is_none() {
         keys(
             f,
             Rect::new(0, h - 2, w, 1),
@@ -441,7 +541,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         );
     }
     if let Some(form) = &s.form {
-        let mw = (w - 6).min(if form.sql() { 100 } else { 78 });
+        let mw = (w - if w < 60 { 2 } else { 6 }).min(if form.sql() { 100 } else { 78 });
         let mh = (h - 2).min(match form.action {
             Settings => 15,
             BackupList => 12 + form.choices.len() as u16,
@@ -477,16 +577,18 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 paint(f, Rect::new(x, row, width, 1), bg);
                 label(f, x, row, 10, &line[..8], style(DIM, bg));
                 label(f, x + 11, row, 24, &line[11..35], style(LIGHT, bg));
-                label(f, x + 37, row, width - 37, &line[37..], style(MINT, bg));
+                if width >= 45 {
+                    label(f, x + 37, row, width - 37, &line[37..], style(MINT, bg));
+                }
             }
             for (i, item) in form.choices.iter().enumerate() {
                 let n = (i + 1).to_string();
                 let selected = form.fields[0].1 == n;
                 label(
                     f,
-                    x + i as u16 * 23,
+                    x + i as u16 * (width / 2),
                     bottom - 1,
-                    23,
+                    width / 2,
                     &format!(" {n}  {item} "),
                     if selected {
                         style(BG, MINT).bold()
@@ -698,6 +800,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 "按数字键选择保留代数",
                 style(DIM, BAR),
             );
+            let step = ((width - 3) / 8).min(5);
             for i in 1..=9 {
                 let num = i.to_string();
                 let selected = &num == value;
@@ -708,7 +811,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 };
                 label(
                     f,
-                    x + (i - 1) * 5,
+                    x + (i - 1) * step,
                     bottom - 3,
                     3,
                     &cell,
@@ -848,7 +951,7 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
                     x,
                     r.bottom() - 5,
                     width,
-                    &format!("F3 补全  {}  {}", items[0], items[1..].join("   ")),
+                    &format!("F3/^G 补全  {}  {}", items[0], items[1..].join("   ")),
                     style(MINT, BAR),
                 );
             }
@@ -874,6 +977,21 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
             Rect::new(x, r.bottom() - 5, width, 3),
         );
     }
+    if width < 68 {
+        label(
+            f,
+            x,
+            r.bottom() - 2,
+            width,
+            if form.sql() {
+                "Enter 提交  ^N 换行  ^T 格式化  Esc 取消"
+            } else {
+                "Enter 暂存  F2 换行  Tab 分列  Esc 取消"
+            },
+            style(MINT, BAR),
+        );
+        return;
+    }
     keys(
         f,
         Rect::new(x, r.bottom() - 2, width, 1),
@@ -891,8 +1009,23 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
     );
 }
 
-fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
+fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize) {
     let form = s.form.as_mut().unwrap();
+    if k.modifiers.contains(M::CONTROL) {
+        k.code = match k.code {
+            K::Char('g') if form.sql() || form.action == Table => K::F(3),
+            K::Char('t') if form.sql() => K::F(4),
+            K::Char('n') if form.sql() || form.action == Paste => K::F(2),
+            other => other,
+        };
+    }
+    if form.fields.is_empty() {
+        k.code = match k.code {
+            K::Char('n') | K::Down => K::PageDown,
+            K::Char('p') | K::Up => K::PageUp,
+            other => other,
+        }
+    }
     if form.action == BackupList {
         let selected = form.fields[0].1.parse::<usize>().unwrap_or(1);
         let n = form.choices.len();
@@ -1120,6 +1253,7 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         K::Char('q') => s.requestQuit(),
         K::Char('o') => s.ask(Open),
         K::Char('s') if k.modifiers.contains(M::ALT) => s.run(|a| a.tab(!a.view.schema)),
+        K::Char('s') => s.ask(Review),
         K::Tab | K::BackTab => *side = !*side,
         K::F(1) => s.ask(Help),
         K::F(2) => s.ask(Switch),
@@ -1143,7 +1277,9 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
             } else {
                 (i + 1).min(s.objects.len() - 1)
             };
-            s.run(|a| a.select(next))
+            if i != next {
+                s.browse(move |a| a.select(next))
+            }
         }
         K::Enter => s.ask(s.cellAction()),
         K::Delete => s.ask(Delete),
@@ -1157,6 +1293,49 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         _ => {}
     }
 }
+// Fast reads keep the old frame on screen, so Ratatui can send just the diff.
+// For long tasks repaint the waiting screen only once, or after a resize.
+fn waitForJob(
+    s: &mut Session,
+    pending: &mut Pending,
+    mut show: impl FnMut(&str, bool) -> Result<()>,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut painted = false;
+    let mut cancelled = false;
+    let mut resized = false;
+    let allowMoves = s.job.as_ref().is_some_and(|job| job.navigation);
+    while s.poll() {
+        let job = s.job.as_mut().unwrap();
+        let slow = start.elapsed() >= Duration::from_millis(120);
+        if slow && !painted {
+            show(job.label, job.cancellable())?;
+            painted = true;
+        }
+        let timeout = Duration::from_millis(if slow { 32 } else { 4 });
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Resize(_, _) => {
+                    resized = true;
+                    painted = false;
+                    pending.clear();
+                }
+                Event::Key(k) if k.kind != KeyEventKind::Release && k.code == K::Esc => {
+                    pending.clear();
+                    cancelled = true;
+                    job.cancel();
+                }
+                Event::Key(k) if allowMoves && !cancelled && !resized => pending.push(k),
+                _ => {}
+            }
+        }
+    }
+    if s.form.is_some() || !s.error.is_empty() {
+        pending.clear();
+    }
+    Ok(())
+}
+
 pub fn run(mut s: Session) -> Result<()> {
     ensure!(
         stdin().is_terminal() && stdout().is_terminal(),
@@ -1166,32 +1345,37 @@ pub fn run(mut s: Session) -> Result<()> {
     let bracketed = crossterm::execute!(stdout(), event::EnableBracketedPaste).is_ok();
     let result = (|| -> Result<()> {
         let (mut side, mut cursor) = (false, 0);
+        let mut pending = Pending::default();
+        let mut batch = 0;
         while !s.quit {
-            if s.poll() {
-                let job = s.job.as_mut().unwrap();
-                term.draw(|f| {
-                    let r = f.area();
-                    paint(f, r, BG);
-                    f.render_widget(
-                        Paragraph::new(job.label).centered().style(style(MINT, BG)),
-                        Rect::new(0, r.height / 2, r.width, 1),
-                    );
-                    if job.cancellable() && r.height >= 5 {
+            if s.job.is_some() {
+                waitForJob(&mut s, &mut pending, |label, cancellable| {
+                    term.draw(|f| {
+                        let r = f.area();
+                        paint(f, r, BG);
                         f.render_widget(
-                            Paragraph::new("Esc  取消任务")
-                                .centered()
-                                .style(style(DIM, BG)),
-                            Rect::new(0, r.height / 2 + 2, r.width, 1),
+                            Paragraph::new(label).centered().style(style(MINT, BG)),
+                            Rect::new(0, r.height / 2, r.width, 1),
                         );
-                    }
+                        if cancellable && r.height >= 5 {
+                            f.render_widget(
+                                Paragraph::new("Esc  取消任务")
+                                    .centered()
+                                    .style(style(DIM, BG)),
+                                Rect::new(0, r.height / 2 + 2, r.width, 1),
+                            );
+                        }
+                        adaptColors(f, palette());
+                    })?;
+                    Ok(())
                 })?;
-                if event::poll(std::time::Duration::from_millis(40))?
-                    && let Event::Key(k) = event::read()?
-                    && k.code == K::Esc
-                {
-                    job.cancel()
+            }
+            if let Some(k) = pending.next() {
+                handle(&mut s, k, &mut side);
+                if s.job.is_some() || s.error.is_empty() {
+                    continue;
                 }
-                continue;
+                pending.clear();
             }
             if let Some(f) = s.form.as_mut()
                 && f.initial
@@ -1199,8 +1383,24 @@ pub fn run(mut s: Session) -> Result<()> {
                 cursor = f.fields.first().map_or(0, |p| p.1.len());
                 f.initial = false
             }
-            term.draw(|f| draw(f, &s, side, cursor))?;
+            if batch == 0 || batch >= 32 || !event::poll(Duration::ZERO)? {
+                let area = term.draw(|f| draw(f, &s, side, cursor))?.area;
+                batch = 0;
+                if tooSmall(area) {
+                    if let Event::Key(k) = event::read()?
+                        && k.kind == KeyEventKind::Press
+                        && k.code == K::Char('q')
+                        && !s.unsaved()
+                        && s.form.is_none()
+                    {
+                        s.requestQuit();
+                    }
+                    continue;
+                }
+            }
             let event = event::read()?;
+            let previousBatch = batch;
+            batch = 0;
             if let Event::Paste(text) = event {
                 if let Some(form) = s.form.as_mut() {
                     if form.action == BackupList {
@@ -1223,9 +1423,18 @@ pub fn run(mut s: Session) -> Result<()> {
                 && k.kind != KeyEventKind::Release
             {
                 if s.form.is_some() {
-                    input(&mut s, k, &mut cursor)
+                    let typing = matches!(k.code, K::Char(_) | K::Backspace)
+                        && !k.modifiers.intersects(M::CONTROL | M::ALT);
+                    input(&mut s, k, &mut cursor);
+                    if typing && s.job.is_none() && s.form.is_some() {
+                        batch = previousBatch + 1;
+                    }
                 } else {
-                    handle(&mut s, k, &mut side)
+                    let key = workspaceKey(k);
+                    handle(&mut s, key, &mut side);
+                    if navigation(key) && s.job.is_none() {
+                        batch = previousBatch + 1;
+                    }
                 }
             }
         }
@@ -1236,4 +1445,57 @@ pub fn run(mut s: Session) -> Result<()> {
     }
     ratatui::restore();
     result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    #[test]
+    fn remoteEditorKeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE items(id INTEGER)")
+            .unwrap();
+        let mut s = Session::new(Some(path));
+        s.ask(Query);
+        let mut cursor = 0;
+        let mut press =
+            |code, modifiers| input(&mut s, KeyEvent::new(code, modifiers), &mut cursor);
+        press(K::Char('u'), M::CONTROL);
+        for ch in "sel".chars() {
+            press(K::Char(ch), M::NONE);
+        }
+        press(K::Char('g'), M::CONTROL);
+        press(K::Char('n'), M::CONTROL);
+        for ch in "123hjklnpsq".chars() {
+            press(K::Char(ch), M::NONE);
+        }
+        assert_eq!(
+            s.form.as_ref().unwrap().fields[0].1,
+            "SELECT\n    123hjklnpsq"
+        );
+        assert!(s.job.is_none() && !s.quit);
+        input(&mut s, KeyEvent::new(K::Char('t'), M::CONTROL), &mut cursor);
+        assert_eq!(s.form.as_ref().unwrap().fields[0].1, "SELECT 123hjklnpsq");
+        let mut term = Terminal::new(TestBackend::new(48, 16)).unwrap();
+        term.draw(|f| {
+            render(f, &s, false, cursor);
+            adaptColors(f, Palette::Mono);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert!(
+            buf.content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+        );
+        let symbols: String = buf.content.iter().map(|c| c.symbol()).collect();
+        let symbols = symbols.replace(' ', "");
+        assert!(
+            symbols.contains("格式化") && symbols.contains("取消"),
+            "{symbols}"
+        );
+    }
 }
