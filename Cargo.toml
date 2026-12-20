@@ -7,7 +7,7 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 blake3 = "1"
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 rusqlite = { version = "0.44", features = ["bundled", "column_metadata", "backup", "hooks", "extra_check", "limits"] }
