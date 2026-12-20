@@ -116,7 +116,8 @@ pub struct View {
     pub table: String,
     pub page: usize,
     pub filter: String,
-    pub sort: Option<(usize, bool)>,
+    pub condition: String,
+    pub sort: Vec<(String, bool)>,
     pub schema: bool,
     pub query: String,
 }
@@ -555,6 +556,13 @@ impl Database {
         self.requiresReopen = false;
         Ok(())
     }
+    pub fn exportDb(&self, preview: bool) -> Result<&Connection> {
+        ensure!(
+            !preview || !self.queued || self.changes.is_empty(),
+            "大库修改尚未执行，请选磁盘数据，或保存后再导出"
+        );
+        Ok(if preview { self.db() } else { &self.source })
+    }
     pub fn interrupt(&self) -> rusqlite::InterruptHandle {
         self.db().get_interrupt_handle()
     }
@@ -641,7 +649,7 @@ impl Database {
                 keyNames.push(id.into())
             }
         }
-        let mut args = vec![];
+        let (clause, mut args) = v.whereClause(&columns)?;
         // SQLite can get a blob's size without materializing the payload.
         let projection = if ordinary {
             columns.iter().map(|c| {
@@ -659,25 +667,16 @@ impl Database {
                 .collect::<String>(),
             quote(&v.table)
         );
-        if !v.filter.is_empty() {
-            sql.push_str(" WHERE (");
-            sql.push_str(
-                &columns
-                    .iter()
-                    .map(|c| format!("CASE WHEN typeof({0})!='blob' THEN instr(lower(CAST({0} AS TEXT)),lower(?1))>0 ELSE 0 END", quote(&c.name)))
-                    .collect::<Vec<_>>()
-                    .join(" OR "),
-            );
-            args.push(Value::Text(v.filter.clone()));
-            sql.push(')');
-        }
+        sql.push_str(&clause);
+        v.validateOrder(&columns)?;
         // Only an unshadowed rowid has a unique integer order independent of collation.
         // INTEGER PRIMARY KEY DESC and composite keys can have a separate PK index.
-        let byAlias = if let Some((i, _)) = v.sort {
+        let byAlias = if let [(name, _)] = v.sort.as_slice() {
             ordinary
                 && !wr
                 && columns
-                    .get(i)
+                    .iter()
+                    .find(|c| &c.name == name)
                     .is_some_and(|c| c.pk && c.kind.eq_ignore_ascii_case("INTEGER"))
                 && db.query_row(
                     "SELECT NOT EXISTS(SELECT 1 FROM pragma_index_list(?) WHERE origin='pk')",
@@ -687,14 +686,18 @@ impl Database {
         } else {
             false
         };
-        let rowidOrder = ordinary && !wr && !keyNames.is_empty() && (v.sort.is_none() || byAlias);
-        let descending = v.sort.is_some_and(|(_, d)| d);
+        let rowidOrder = ordinary && !wr && !keyNames.is_empty() && (v.sort.is_empty() || byAlias);
+        let descending = v.sort.first().is_some_and(|(_, d)| *d);
         let mut reverse = false;
         let mut offset = v.page * PAGE;
         if rowidOrder {
             let id = quote(&keyNames[0]);
             if let Some((key, next)) = boundary {
-                sql.push_str(if args.is_empty() { " WHERE " } else { " AND " });
+                sql.push_str(if clause.is_empty() {
+                    " WHERE "
+                } else {
+                    " AND "
+                });
                 sql.push_str(&id);
                 sql.push_str(if next != descending { " > ?" } else { " < ?" });
                 args.push(Value::Integer(key));
@@ -705,14 +708,9 @@ impl Database {
                 " ORDER BY {id} {}",
                 if reverse != descending { "DESC" } else { "ASC" }
             ));
-        } else if let Some((i, desc)) = v.sort
-            && let Some(c) = columns.get(i)
-        {
-            sql.push_str(&format!(
-                " ORDER BY {} {}",
-                quote(&c.name),
-                if desc { "DESC" } else { "ASC" }
-            ));
+        } else if !v.sort.is_empty() {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&v.ordering());
         }
         sql.push_str(&format!(" LIMIT {} OFFSET {offset}", PAGE + 1));
         let mut grid = fetch(

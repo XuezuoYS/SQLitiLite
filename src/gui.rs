@@ -258,6 +258,7 @@ impl Workspace {
                 (Key::G, Blob),
                 (Key::W, CsvImport),
                 (Key::X, CsvExport),
+                (Key::A, CsvTable),
                 (Key::T, Script),
                 (Key::P, Plan),
                 (Key::S, Review),
@@ -659,6 +660,7 @@ impl Workspace {
                         ("BLOB 文件    Ctrl+G", Blob),
                         ("导入 CSV    Ctrl+W", CsvImport),
                         ("导出本页    Ctrl+X", CsvExport),
+                        ("导出全表    Ctrl+A", CsvTable),
                         ("执行计划    Ctrl+P", Plan),
                         ("写入脚本    Ctrl+T", Script),
                     ] {
@@ -724,13 +726,14 @@ impl Workspace {
         border(&p, filter, 6, LINE);
         p.circle_stroke(pos2(l + 16., 190.), 5., (1.5, MUTED));
         line(&p, l + 20., 194., l + 25., 199., MUTED);
+        let summary = s.view.summary();
         clip(
             &p,
             filter.with_min_x(l + 34.),
-            if s.view.filter.is_empty() {
+            if summary.is_empty() {
                 "筛选当前表    F3"
             } else {
-                &s.view.filter
+                &summary
             },
             14.,
             MUTED,
@@ -898,16 +901,7 @@ impl Workspace {
                 for (j, c) in s.grid.columns.iter().enumerate() {
                     let r = boxAt(x, y, widths[j], 43.);
                     let key = if c.pk { "  PK" } else { "" };
-                    let order = match s.view.sort {
-                        Some((i, d)) if i == j => {
-                            if d {
-                                "  ↓"
-                            } else {
-                                "  ↑"
-                            }
-                        }
-                        _ => "",
-                    };
+                    let order = s.view.marker(&c.name);
                     clip(
                         &p,
                         r.shrink2(vec2(10., 0.)),
@@ -1032,6 +1026,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
             | ExportConfirm
             | CsvImport
             | CsvExport
+            | CsvTable
             | CsvPreview
             | Fill
             | Settings
@@ -1236,6 +1231,13 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                 ui.add_space(4.);
                             }
                         } else {
+                            if f.action==CsvTable && i>0{
+                                ui.horizontal(|ui|{
+                                    let labels=if i==1{["全表","当前筛选和排序"]}else{["磁盘数据","含暂存预览"]};
+                                    for (j,label) in labels.iter().enumerate(){ui.radio_value(v,(j+1).to_string(),*label);}
+                                });
+                                continue;
+                            }
                             if matches!(f.action,Index | Column) && i>0{
                                 let options:Vec<&str>=match (f.action,i){
                                     (Index,1)=>s.grid.columns.iter().enumerate().filter(|(idx,_)|*idx!=s.col).map(|(_,c)|c.name.as_str()).collect(),
@@ -1326,6 +1328,19 @@ fn dialog(ctx: &Context, s: &mut Session) {
                                     if res.has_focus() { ACCENT } else { LINE },
                                 );
                             }
+                            if sql && (ui.button("格式化 SQL    F4").clicked() || ui.input(|i| i.key_pressed(Key::F4))){
+                                match crate::sql::formatSql(v){
+                                    Ok(text)=>{
+                                        *v=text;
+                                        let cursor=text::CCursor::new(v.chars().count());
+                                        output.state.cursor.set_char_range(Some(text::CCursorRange::one(cursor)));
+                                        output.state.clone().store(ui.ctx(),res.id);
+                                        res.request_focus();
+                                        s.error.clear();
+                                    }
+                                    Err(e)=>s.error=e.to_string(),
+                                }
+                            }
                             if sql || f.action==Paste {
                                 ui.label(
                                     RichText::new(format!("{} 行    ·    {} B          Ctrl+Enter 提交    ·    Esc 取消",v.lines().count().max(1),v.len()))
@@ -1340,7 +1355,7 @@ fn dialog(ctx: &Context, s: &mut Session) {
                             {
                                 *v = path.display().to_string();
                             }
-                            if matches!(f.action, BlobImport | BlobExport | CsvImport | CsvExport)
+                            if i==0 && matches!(f.action, BlobImport | BlobExport | CsvImport | CsvExport | CsvTable)
                                 && ui.button("选择文件…").clicked()
                             {
                                 let dialog = rfd::FileDialog::new();
@@ -1416,7 +1431,7 @@ impl Workspace {
             centered(ui.painter(), area, job.label, 19., INK);
             let r = Rect::from_center_size(area.center() + vec2(0., 56.), vec2(160., 36.));
             if job.cancellable()
-                && (button(ui, r, "取消查询   Esc", false)
+                && (button(ui, r, "取消任务   Esc", false)
                     || ctx.input(|i| i.key_pressed(Key::Escape)))
             {
                 job.cancel()
@@ -1449,8 +1464,6 @@ impl Workspace {
         let selection;
         let msg = if !s.error.is_empty() {
             &s.error
-        } else if let Some(note) = s.queueNotice() {
-            note
         } else if s.anchor.is_some() {
             selection = format!(
                 "已选 {}    ·    Ctrl+C 复制    Esc 取消",
@@ -1459,6 +1472,8 @@ impl Workspace {
             &selection
         } else if !s.message.is_empty() {
             &s.message
+        } else if let Some(note) = s.queueNotice() {
+            note
         } else if s.pending() > 0 {
             "修改仅保存在内存中"
         } else {
@@ -1506,7 +1521,9 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| app.render(ui));
+        ctx.run_ui(input, |ui| app.render(ui))
+            .textures_delta
+            .clear();
         while app.s.poll() {
             std::thread::sleep(std::time::Duration::from_millis(1))
         }
@@ -1542,6 +1559,35 @@ mod tests {
             )
         }
         frame(ctx, app, vec![]);
+    }
+    #[test]
+    fn guiSqlAndFilter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES(1),(2)")
+            .unwrap();
+        let mut app = Workspace {
+            s: Session::new(Some(path)),
+            find: String::new(),
+            reveal: false,
+        };
+        let ctx = Context::default();
+        fonts(&ctx);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        key(&ctx, &mut app, Key::F3, Modifiers::NONE);
+        app.s.form.as_mut().unwrap().fields[1].1 = "id=2".into();
+        key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.s.grid.rows.len(), 1);
+        key(&ctx, &mut app, Key::F6, Modifiers::NONE);
+        key(&ctx, &mut app, Key::F4, Modifiers::NONE);
+        assert!(app.s.form.as_ref().unwrap().fields[0].1.contains("\nFROM"));
+        key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+        key(&ctx, &mut app, Key::A, Modifiers::COMMAND);
+        assert_eq!(app.s.form.as_ref().unwrap().action, CsvTable);
     }
     #[test]
     fn guiPasteRange() {

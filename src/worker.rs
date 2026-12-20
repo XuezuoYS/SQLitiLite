@@ -35,7 +35,14 @@ impl Session {
             return;
         }
         let interrupt = if read {
-            self.db.as_ref().map(|d| d.interrupt())
+            self.db.as_ref().map(|d| {
+                if let Some(scope) = self.form.as_ref().and_then(|f| f.scope)
+                    && let Ok(conn) = d.exportDb(scope.preview)
+                {
+                    return conn.get_interrupt_handle();
+                }
+                d.interrupt()
+            })
         } else {
             None
         };
@@ -71,7 +78,12 @@ impl Session {
                 Ok(state) => {
                     *self = state;
                     if job.cancelled && !self.error.is_empty() {
-                        self.error = "已取消查询".into()
+                        self.error = if self.form.as_ref().is_some_and(|f| f.scope.is_some()) {
+                            "已取消导出"
+                        } else {
+                            "已取消查询"
+                        }
+                        .into()
                     }
                 }
                 Err(_) => self.error = "工作线程意外中止，请重新打开并检查文件".into(),
@@ -87,7 +99,10 @@ impl Session {
         match f.action {
             Query | Filter | Plan => self.background("正在查询", true, Session::submit),
             Confirm => self.background("正在校验备份并写入", false, Session::submit),
-            CsvImport | CsvExport | ExportConfirm => {
+            ExportConfirm if f.scope.is_some() => {
+                self.background("正在导出 CSV", true, Session::submit)
+            }
+            CsvImport | CsvExport | CsvTable | ExportConfirm => {
                 self.background("正在处理文件", false, Session::submit)
             }
             BackupList => self.background("正在核验并打开只读备份", false, Session::submit),

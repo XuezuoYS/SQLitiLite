@@ -179,10 +179,10 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             "{}    /    {}    {}",
             s.view.table,
             tab,
-            if s.view.filter.is_empty() {
+            if s.view.filter.is_empty() && s.view.condition.is_empty() {
                 String::new()
             } else {
-                format!("筛选  {}", s.view.filter)
+                format!("筛选  {}", s.view.summary())
             }
         );
         label(
@@ -269,15 +269,10 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             }
             last = j + 1;
             let active = j == s.col && !side;
-            let order = if s.view.sort == Some((j, false)) {
-                " ^"
-            } else if s.view.sort == Some((j, true)) {
-                " v"
-            } else if c.pk {
-                " *"
-            } else {
-                ""
-            };
+            let mut order = s.view.marker(&c.name);
+            if order.is_empty() && c.pk {
+                order.push_str(" *");
+            }
             label(
                 f,
                 x + 1,
@@ -365,10 +360,10 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         &s.error
     } else if s.anchor.is_some() && s.mode() != Mode::Read {
         &range
-    } else if let Some(note) = s.queueNotice() {
-        note
     } else if !s.message.is_empty() {
         &s.message
+    } else if let Some(note) = s.queueNotice() {
+        note
     } else if s.pending() > 0 {
         "修改仅在内存中，Ctrl+S 核对保存"
     } else if s.db.is_none() {
@@ -415,7 +410,8 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
                 ("F4", "查看"),
                 ("F5", "结构"),
                 ("F6", "查询"),
-                ("^X", "导出 CSV"),
+                ("^X", "本页"),
+                ("^A", "全表"),
                 ("^Q", "退出"),
             ],
         );
@@ -566,7 +562,7 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             textH
                 .saturating_sub(4)
                 .min(3 + (form.fields.len() as u16 - 3) / 2)
-        } else if matches!(form.action, Insert | Index | Column) {
+        } else if matches!(form.action, Insert | Index | Column | Filter | CsvTable) {
             textH.saturating_sub(4).min(form.fields.len() as u16)
         } else {
             0
@@ -646,7 +642,11 @@ pub(crate) fn draw(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
             }
         } else if preview > 0 {
             let start = (form.focus + 1).saturating_sub(preview as usize);
-            let nameWidth = width / 3;
+            let nameWidth = if form.action == CsvTable {
+                (width * 2 / 3).min(39)
+            } else {
+                width / 3
+            };
             for (i, (name, value)) in form
                 .fields
                 .iter()
@@ -881,7 +881,11 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
             ("Enter", form.accept()),
             ("F2", "换行"),
             ("Tab", if form.sql() { "缩进" } else { "分列" }),
-            ("^U", "清空"),
+            if form.sql() {
+                ("F4", "格式化")
+            } else {
+                ("^U", "清空")
+            },
             ("Esc", "取消"),
         ],
     );
@@ -939,6 +943,17 @@ fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
             .find('\n')
             .map_or(value.len(), |n| *cursor + n);
         match k.code {
+            K::F(4) if form.action != Paste => {
+                match crate::sql::formatSql(value) {
+                    Ok(text) => {
+                        *value = text;
+                        *cursor = value.len();
+                        s.error.clear();
+                    }
+                    Err(e) => s.error = e.to_string(),
+                }
+                return;
+            }
             K::F(3) if form.action != Paste => {
                 let (len, items) =
                     crate::sql::suggestions(&value[..*cursor], &s.objects, &s.grid.columns);
@@ -1042,7 +1057,11 @@ fn input(s: &mut Session, k: KeyEvent, cursor: &mut usize) {
                     *cursor = 0
                 }
                 K::Char(ch) if !k.modifiers.intersects(M::CONTROL | M::ALT) => {
-                    if (form.action == Switch || !form.choices.is_empty()) && ch.is_ascii_digit() {
+                    if (form.action == Switch
+                        || (form.action == CsvTable && form.focus > 0)
+                        || !form.choices.is_empty())
+                        && ch.is_ascii_digit()
+                    {
                         value.clear();
                         *cursor = 0
                     }
@@ -1078,6 +1097,7 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
             K::Char('g') => s.ask(Blob),
             K::Char('w') => s.ask(CsvImport),
             K::Char('x') => s.ask(CsvExport),
+            K::Char('a') => s.ask(CsvTable),
             K::Char('t') => s.ask(Script),
             K::Char('p') => s.ask(Plan),
             K::Char('s') => s.ask(Review),
@@ -1158,7 +1178,7 @@ pub fn run(mut s: Session) -> Result<()> {
                     );
                     if job.cancellable() && r.height >= 5 {
                         f.render_widget(
-                            Paragraph::new("Esc  取消查询")
+                            Paragraph::new("Esc  取消任务")
                                 .centered()
                                 .style(style(DIM, BG)),
                             Rect::new(0, r.height / 2 + 2, r.width, 1),

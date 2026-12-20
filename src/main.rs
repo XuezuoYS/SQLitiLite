@@ -37,5 +37,6 @@ fn main() -> Result<()> {
     }
 }
 
+mod filter;
 #[cfg(test)]
 mod tests;

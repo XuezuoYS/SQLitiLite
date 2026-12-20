@@ -24,6 +24,7 @@ pub enum Action {
     CsvImport,
     CsvPreview,
     CsvExport,
+    CsvTable,
     Edit,
     Inspect,
     Structure,
@@ -49,6 +50,7 @@ pub enum Action {
 use Action::*;
 #[derive(Clone)]
 pub struct Form {
+    pub scope: Option<crate::csv::Scope>,
     pub bytes: Option<std::sync::Arc<Vec<u8>>>,
     target: Option<PathBuf>,
     pub choices: Vec<String>,
@@ -65,6 +67,7 @@ pub struct Form {
 impl Form {
     fn new(action: Action, title: &str, note: &str) -> Self {
         Self {
+            scope: None,
             bytes: None,
             target: None,
             choices: Vec::new(),
@@ -131,7 +134,7 @@ impl Form {
             Query => "运行查询",
             Plan => "查看计划",
             Script | Paste | Fill | BlobImport | CsvPreview => "暂存修改",
-            Blob | BlobExport | CsvImport | CsvExport => "下一步",
+            Blob | BlobExport | CsvImport | CsvExport | CsvTable => "下一步",
             ExportConfirm => "确认导出",
             Recent => "载入查询",
             Open => "打开文件",
@@ -385,7 +388,9 @@ impl Session {
             "仅数据表支持点击排序"
         );
         let mut v = self.view.clone();
-        v.sort = Some((i, v.sort == Some((i, false))));
+        let name = self.grid.columns.get(i).context("无效列")?.name.clone();
+        let desc = matches!(v.sort.as_slice(),[(n,false)] if *n==name);
+        v.sort = vec![(name, desc)];
         v.page = 0;
         self.load(v)
     }
@@ -456,7 +461,7 @@ impl Session {
             Help => {
                 return Ok(simple(
                     "快捷键",
-                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nCtrl+T  写入脚本     Ctrl+P  执行计划     Ctrl+G  BLOB\nCtrl+W  导入 CSV     Ctrl+X  导出本页 CSV\nShift+方向键  选区    Ctrl+C / V  复制 / 粘贴    Ctrl+F  填充\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  查看备份 / 返回原库\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
+                    "Ctrl+O  打开文件     Ctrl+K  新建库\nF2  编辑模式     F3  筛选     Ctrl+L  最近查询\nF4  查看或编辑     F5  管理结构     F6  查询 SQL     F7  暂存 SQL\nCtrl+T  写入脚本     Ctrl+P  执行计划     Ctrl+G  BLOB\nCtrl+W  导入 CSV     Ctrl+X  导出本页 CSV    Ctrl+A  导出全表\nShift+方向键  选区    Ctrl+C / V  复制 / 粘贴    Ctrl+F  填充\nF8  新建表     F9  追加列     F10  索引\nAlt+S  结构 / 数据     Ctrl+N  新增行     Ctrl+E  复制行     Del  删除行\nCtrl+Z / Y  撤销 / 重做     Ctrl+S  核对保存\nCtrl+B  备份设置     Ctrl+R  查看备份 / 返回原库\nCtrl+D  放弃修改     Ctrl+Q  退出\n终端用 Tab 切换区域或字段，空格排序，PgUp / PgDn 翻页。",
                 ));
             }
             Settings => {
@@ -579,6 +584,21 @@ impl Session {
                 "源文件",
                 "",
             ),
+            CsvTable => {
+                ensure!(
+                    self.grid.ordinary && self.view.query.is_empty() && !self.view.schema,
+                    "请先选中普通表的数据页"
+                );
+                let mut f = field(
+                    "流式导出 CSV",
+                    "Tab 切换，输入 1 或 2。导出完整字段，BLOB 转十六进制。\n电子表格打开不可信数据时请禁用公式。",
+                    "目标文件",
+                    "",
+                );
+                f.field("范围 · 1 全表 / 2 当前筛选和排序", "1");
+                f.field("来源 · 1 磁盘 / 2 含暂存预览", "1");
+                f
+            }
             CsvExport => field(
                 "导出本页 CSV",
                 "导出当前页的显示值和列名，包含暂存预览。仅创建新文件。\n用电子表格打开不可信数据时请禁用公式。",
@@ -710,12 +730,21 @@ impl Session {
                     &(db.mode as u8 + 1).to_string(),
                 )
             }
-            Filter => field(
-                "筛选数据",
-                "匹配任意字段。清空后显示全部。",
-                "搜索内容",
-                &self.view.filter,
-            ),
+            Filter => {
+                ensure!(
+                    !self.view.table.is_empty() && self.view.query.is_empty() && !self.view.schema,
+                    "请先切换到表的数据页"
+                );
+                let mut f = field(
+                    "筛选与排序",
+                    "快速搜索和条件同时生效。Tab 切换，清空后取消。\n例：(id >= 10 OR name LIKE '李%') AND age IS NOT NULL",
+                    "快速搜索",
+                    &self.view.filter,
+                );
+                f.field("条件 · 不写 WHERE", &self.view.condition);
+                f.field("排序 · 例 name ASC, id DESC", &self.view.ordering());
+                f
+            }
             Recent => {
                 ensure!(!self.recent.is_empty(), "本次打开后还没有成功的查询");
                 let mut f = field(
@@ -1016,6 +1045,47 @@ impl Session {
                 self.form = Some(preview);
                 return Ok(());
             }
+            CsvTable => {
+                let path = backup::newTarget(Path::new(f.value(0).trim().trim_matches('"')))?;
+                ensure!(
+                    matches!(f.value(1), "1" | "2") && matches!(f.value(2), "1" | "2"),
+                    "范围和来源请填 1 或 2"
+                );
+                let scope = crate::csv::Scope {
+                    filtered: f.value(1) == "2",
+                    preview: f.value(2) == "2",
+                };
+                let db = self.db.as_ref().context("请打开数据库")?;
+                db.exportDb(scope.preview)?;
+                let range = if scope.filtered {
+                    format!(
+                        "当前筛选和排序的所有页\n{}  {}",
+                        self.view.summary(),
+                        self.view.ordering()
+                    )
+                } else {
+                    "全表，忽略筛选和排序".into()
+                };
+                let origin = if scope.preview {
+                    "当前预览，包含已执行的暂存修改"
+                } else {
+                    "磁盘数据，不含暂存修改"
+                };
+                let mut next = Form::new(
+                    ExportConfirm,
+                    "确认导出 CSV",
+                    &format!(
+                        "{} · {}\n{range}\n{origin}\n仅创建新文件：{}",
+                        db.path.display(),
+                        quote(&self.view.table),
+                        path.display()
+                    ),
+                );
+                next.target = Some(path);
+                next.scope = Some(scope);
+                self.form = Some(next);
+                return Ok(());
+            }
             BlobExport | CsvExport => {
                 let path = backup::newTarget(Path::new(f.value(0).trim().trim_matches('"')))?;
                 let bytes = if f.action == CsvExport {
@@ -1038,6 +1108,16 @@ impl Session {
                 return Ok(());
             }
             ExportConfirm => {
+                if let Some(scope) = f.scope {
+                    let n = crate::csv::stream(
+                        self.db.as_ref().context("请打开数据库")?,
+                        &self.view,
+                        scope,
+                        f.target.as_deref().context("缺少路径")?,
+                    )?;
+                    self.message = format!("已导出 {n} 行  {}", self.queueNotice().unwrap_or(""));
+                    return Ok(());
+                }
                 crate::editing::export(
                     f.target.as_deref().context("缺少路径")?,
                     f.bytes.as_ref().context("缺少内容")?,
@@ -1148,7 +1228,9 @@ impl Session {
                     ..Default::default()
                 };
                 if f.action == Filter {
-                    v.filter = f.value(0).into()
+                    v.filter = f.value(0).into();
+                    v.condition = f.value(1).trim().into();
+                    v.sort = crate::filter::sort(f.value(2), &self.grid.columns)?;
                 } else if f.action == Plan {
                     v.query = format!("EXPLAIN QUERY PLAN {}", f.value(0))
                 } else {

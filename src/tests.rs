@@ -1443,3 +1443,207 @@ fn completeSql() {
     assert!(suggest("sel").contains(&"SELECT".into()));
     assert!(suggest("-- sel").is_empty() && suggest("SELECT 'it").is_empty());
 }
+
+#[test]
+fn advancedFilterAndSort() {
+    let (dir, mut s) = fixture();
+    Connection::open(dir.path().join("test.db")).unwrap().execute_batch("ALTER TABLE items ADD COLUMN \"a,b\" REAL; WITH RECURSIVE t(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM t WHERE n<130) INSERT INTO items SELECT n,'O''Neil',n%2 FROM t").unwrap();
+    s.refresh().unwrap();
+    s.ask(Filter);
+    let fields = &mut s.form.as_mut().unwrap().fields;
+    fields[0].1 = "neil".into();
+    fields[1].1 =
+        "(v = 'O''Neil' OR v IS NULL) AND id BETWEEN 5 AND 120 AND \"a,b\" >= -0.5".into();
+    fields[2].1 = "\"a,b\" ASC, id DESC".into();
+    s.submit();
+    ok(&s);
+    assert!(!s.grid.rowidOrder);
+    let mut ids = vec![];
+    loop {
+        ids.extend(
+            s.grid
+                .rows
+                .iter()
+                .map(|r| display(&r[0]).parse::<i32>().unwrap()),
+        );
+        if !s.grid.more {
+            break;
+        }
+        s.page(true).unwrap();
+    }
+    let mut expected = (5..=120).collect::<Vec<_>>();
+    expected.sort_by_key(|n| (n % 2, -n));
+    assert_eq!(ids, expected);
+    s.page(false).unwrap();
+    assert_eq!(display(&s.grid.rows[0][0]), expected[50].to_string());
+    for (condition, sort) in [
+        ("id=3; DELETE FROM items", ""),
+        ("id IN (SELECT id FROM items)", ""),
+        ("missing IS NULL", ""),
+        ("id=1) OR (1", ""),
+        ("", "id, id DESC"),
+        ("", "v;DROP TABLE items"),
+    ] {
+        s.ask(Filter);
+        let fields = &mut s.form.as_mut().unwrap().fields;
+        fields[1].1 = condition.into();
+        fields[2].1 = sort.into();
+        s.submit();
+        assert!(!s.error.is_empty() && s.form.is_some());
+        assert_eq!(s.view.page, 1);
+        s.cancel();
+    }
+    s.ask(Filter);
+    for (_, value) in &mut s.form.as_mut().unwrap().fields {
+        value.clear();
+    }
+    s.form.as_mut().unwrap().fields[1].1 = "v IS NOT NULL".into();
+    s.submit();
+    ok(&s);
+    s.page(true).unwrap();
+    assert_eq!(display(&s.grid.rows[0][0]), "51");
+}
+
+#[test]
+fn streamScopesAndConfirmation() {
+    let (dir, mut s) = fixture();
+    safe(&mut s);
+    edit(&mut s, "新,\"值\"\n");
+    s.ask(Filter);
+    let fields = &mut s.form.as_mut().unwrap().fields;
+    fields[1].1 = "id IN (1)".into();
+    fields[2].1 = "v DESC, id ASC".into();
+    s.submit();
+    ok(&s);
+    for (range, source, want) in [
+        ("1", "1", "id,v\r\n1,old\r\n2,more\r\n"),
+        ("2", "1", "id,v\r\n1,old\r\n"),
+        ("2", "2", "id,v\r\n1,\"新,\"\"值\"\"\n\"\r\n"),
+        ("1", "2", "id,v\r\n1,\"新,\"\"值\"\"\n\"\r\n2,more\r\n"),
+    ] {
+        let p = dir.path().join(format!("out{range}{source}.csv"));
+        s.ask(CsvTable);
+        let fields = &mut s.form.as_mut().unwrap().fields;
+        fields[0].1 = p.display().to_string();
+        fields[1].1 = range.into();
+        fields[2].1 = source.into();
+        s.submit();
+        ok(&s);
+        assert!(!p.exists());
+        assert_eq!(s.form.as_ref().unwrap().action, ExportConfirm);
+        s.submit();
+        ok(&s);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), want);
+        assert_eq!(s.pending(), 1);
+    }
+    assert_eq!(read(&dir, "test.db"), "old");
+}
+
+#[test]
+fn streamLargeValuesAndErrors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE t(i INTEGER PRIMARY KEY,b BLOB,v TEXT); WITH RECURSIVE t1(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM t1 WHERE i<70) INSERT INTO t SELECT i,zeroblob(66000),'001' FROM t1").unwrap();
+    let s = Session::new(Some(path));
+    let dest = dir.path().canonicalize().unwrap().join("all.csv");
+    let export = |p: &std::path::Path| {
+        crate::csv::stream(
+            s.db.as_ref().unwrap(),
+            &s.view,
+            crate::csv::Scope {
+                filtered: false,
+                preview: false,
+            },
+            p,
+        )
+    };
+    assert_eq!(export(&dest).unwrap(), 70);
+    let bytes = std::fs::read(&dest).unwrap();
+    assert!(
+        bytes.len() > 8 * 1024 * 1024
+            && bytes.starts_with(b"i,b,v\r\n1,hex:00")
+            && bytes.ends_with(b",text:001\r\n")
+    );
+    assert!(export(&dest).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    db.execute_batch("INSERT INTO t VALUES(71,NULL,CAST(x'ff' AS TEXT))")
+        .unwrap();
+    let bad = dir.path().canonicalize().unwrap().join("bad.csv");
+    assert!(export(&bad).is_err());
+    assert!(!bad.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn sqlFormatting() {
+    let sql = "select '甲,;''乙',X'AB',\"order by\" from (select 1 as \"order by\") where 1=1 -- from here\n and 2 > 1; select /* x; */ 3";
+    let formatted = crate::sql::formatSql(sql).unwrap();
+    assert!(formatted.contains("\nfrom (\n    select"));
+    assert!(formatted.contains("-- from here\nand"));
+    assert!(formatted.contains(";\nselect /* x; */ 3"));
+    assert_eq!(crate::sql::formatSql(&formatted).unwrap(), formatted);
+    Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&formatted)
+        .unwrap();
+    assert!(crate::sql::formatSql(&"x".repeat(262145)).is_err());
+}
+
+#[test]
+fn queueExportRequiresExplicitDiskSource() {
+    let (dir, mut s) = fixture();
+    safe(&mut s);
+    s.db.as_mut().unwrap().queued = true;
+    edit(&mut s, "queued");
+    s.ask(CsvTable);
+    let out = dir.path().join("test.csv");
+    let fields = &mut s.form.as_mut().unwrap().fields;
+    fields[0].1 = out.display().to_string();
+    fields[2].1 = "2".into();
+    s.submit();
+    assert!(s.error.contains("尚未执行"));
+    assert!(!out.exists());
+    s.form.as_mut().unwrap().fields[2].1 = "1".into();
+    s.submit();
+    ok(&s);
+    std::fs::write(&out, b"keep").unwrap();
+    s.submit();
+    assert!(!s.error.is_empty());
+    assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+    assert_eq!(s.pending(), 1);
+    assert_eq!(read(&dir, "test.db"), "old");
+}
+
+#[test]
+fn csvStreamMatchesPage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE t(\"a,b\",b,c,d,e,f,g,h); INSERT INTO t VALUES(NULL,'NULL','001',x'0102fe',1.5,5,'text:a,b','');").unwrap();
+    let s = Session::new(Some(path));
+    let dest = crate::backup::newTarget(&dir.path().join("table.csv")).unwrap();
+    for n in [1, 0] {
+        assert_eq!(
+            crate::csv::stream(
+                s.db.as_ref().unwrap(),
+                &s.view,
+                crate::csv::Scope {
+                    filtered: false,
+                    preview: false
+                },
+                &dest
+            )
+            .unwrap(),
+            n
+        );
+        let bytes = std::fs::read(&dest).unwrap();
+        if n == 1 {
+            assert_eq!(bytes, crate::csv::page(&s.grid).unwrap());
+        } else {
+            assert_eq!(bytes, b"\"a,b\",b,c,d,e,f,g,h\r\n");
+        }
+        std::fs::remove_file(&dest).unwrap();
+        db.execute_batch("DELETE FROM t").unwrap();
+    }
+}

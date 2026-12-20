@@ -28,12 +28,22 @@ pub fn readFile(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub fn export(path: &Path, bytes: &[u8]) -> Result<()> {
+    exportWith(path, |out| {
+        out.write_all(bytes)?;
+        Ok(())
+    })
+}
+pub fn exportWith<T>(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<T>,
+) -> Result<T> {
+    ensure!(crate::backup::newTarget(path)? == path, "目标目录已变化");
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无效路径")?)?;
-    tmp.write_all(bytes)?;
+    let result = write(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path)
         .context("无法导出，不会覆盖已有文件")?;
-    Ok(())
+    Ok(result)
 }
 pub fn dump(bytes: &[u8], offset: usize, stride: usize) -> String {
     let mut s = format!(
