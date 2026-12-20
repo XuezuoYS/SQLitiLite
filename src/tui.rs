@@ -4,6 +4,7 @@ use crate::{
     terminalInput::{Pending, navigation, workspaceKey},
 };
 use Action::*;
+mod cellEditor;
 mod sqlPanel;
 use anyhow::{Result, ensure};
 use crossterm::event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M};
@@ -559,8 +560,12 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         if matches!(form.action, Query | Recent) {
             return;
         }
+        if form.action == Edit {
+            return cellEditor::draw(f, s, cursor);
+        }
         let mw = (w - if w < 60 { 2 } else { 6 }).min(if form.sql() { 100 } else { 78 });
         let mh = (h - 2).min(match form.action {
+            Switch => 13,
             Settings => 15,
             BackupList => 12 + form.choices.len() as u16,
             _ => 24,
@@ -578,6 +583,41 @@ fn render(f: &mut Frame, s: &Session, side: bool, cursor: usize) {
         let y = r.y + 2;
         let width = mw - 6;
         let bottom = r.bottom() - 3;
+        if form.action == Switch {
+            for (i, name) in ["只读", "安全编辑", "完全放行"].iter().enumerate() {
+                let n = i + 1;
+                let current = form.fields[0].1 == n.to_string();
+                let row = y + i as u16;
+                let bg = if current { ACTIVE } else { BAR };
+                paint(f, Rect::new(x, row, width, 1), bg);
+                label(
+                    f,
+                    x,
+                    row,
+                    width,
+                    &format!(
+                        " F{n} / {n}    {name}  {}",
+                        if current { "（当前）" } else { "" }
+                    ),
+                    style(if current { MINT } else { LIGHT }, bg),
+                );
+            }
+            f.render_widget(
+                Paragraph::new(form.note.lines().last().unwrap_or_default())
+                    .style(style(WARN, BAR))
+                    .wrap(Wrap { trim: false }),
+                Rect::new(x, y + 4, width, 2),
+            );
+            label(
+                f,
+                x,
+                bottom,
+                width,
+                "按对应键立即切换    Esc 取消",
+                style(LIGHT, BAR),
+            );
+            return;
+        }
         if form.sql() || form.action == Paste {
             drawEditor(f, s, r, cursor);
             return;
@@ -1066,11 +1106,27 @@ fn drawEditor(f: &mut Frame, s: &Session, r: Rect, cursor: usize) {
     );
 }
 
-fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize) {
+fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize, area: Rect) {
     if sqlPanel::input(s, k) {
         return;
     }
     let form = s.form.as_mut().unwrap();
+    if form.action == Switch {
+        if k.kind == KeyEventKind::Press && !k.modifiers.intersects(M::CONTROL | M::ALT) {
+            let choice = match k.code {
+                K::F(n @ 1..=3) => n.to_string(),
+                K::Char(n @ '1'..='3') => n.to_string(),
+                K::Esc => return s.cancel(),
+                _ => return,
+            };
+            form.fields[0].1 = choice;
+            s.submitInteractive();
+        }
+        return;
+    }
+    if form.action == Edit && cellEditor::input(&mut form.fields[0].1, cursor, k, area) {
+        return;
+    }
     if k.modifiers.contains(M::CONTROL) {
         k.code = match k.code {
             K::Char('g') if form.sql() || form.action == Table => K::F(3),
@@ -1259,9 +1315,7 @@ fn input(s: &mut Session, mut k: KeyEvent, cursor: &mut usize) {
                     *cursor = 0
                 }
                 K::Char(ch) if !k.modifiers.intersects(M::CONTROL | M::ALT) => {
-                    if (form.action == Switch
-                        || (form.action == CsvTable && form.focus > 0)
-                        || !form.choices.is_empty())
+                    if ((form.action == CsvTable && form.focus > 0) || !form.choices.is_empty())
                         && ch.is_ascii_digit()
                     {
                         value.clear();
@@ -1346,7 +1400,7 @@ fn handle(s: &mut Session, k: KeyEvent, side: &mut bool) {
         K::Char('s') => s.ask(Review),
         K::Tab | K::BackTab => *side = !*side,
         K::F(1) => s.ask(Help),
-        K::F(2) => s.ask(Switch),
+        K::F(2) if k.kind == KeyEventKind::Press => s.ask(Switch),
         K::F(3) | K::Char('/') => s.ask(Filter),
         K::F(4) => s.ask(s.cellAction()),
         K::F(5) => s.ask(Structure),
@@ -1444,6 +1498,7 @@ pub fn run(mut s: Session) -> Result<()> {
         let (mut side, mut cursor) = (false, 0);
         let mut pending = Pending::default();
         let mut batch = 0;
+        let mut area = Rect::default();
         while !s.quit {
             if s.job.is_some() {
                 waitForJob(&mut s, &mut pending, |label, cancellable| {
@@ -1481,7 +1536,7 @@ pub fn run(mut s: Session) -> Result<()> {
                 f.initial = false
             }
             if batch == 0 || batch >= 32 || !event::poll(Duration::ZERO)? {
-                let area = term.draw(|f| draw(f, &s, side, cursor))?.area;
+                area = term.draw(|f| draw(f, &s, side, cursor))?.area;
                 batch = 0;
                 if tooSmall(area) {
                     if let Event::Key(k) = event::read()?
@@ -1500,7 +1555,7 @@ pub fn run(mut s: Session) -> Result<()> {
             batch = 0;
             if let Event::Paste(text) = event {
                 if let Some(form) = s.form.as_mut() {
-                    if matches!(form.action, BackupList | Recent) {
+                    if matches!(form.action, BackupList | Recent | Switch) {
                         continue;
                     }
                     if form.action == Query {
@@ -1525,7 +1580,7 @@ pub fn run(mut s: Session) -> Result<()> {
                 if s.form.is_some() {
                     let typing = matches!(k.code, K::Char(_) | K::Backspace)
                         && !k.modifiers.intersects(M::CONTROL | M::ALT);
-                    input(&mut s, k, &mut cursor);
+                    input(&mut s, k, &mut cursor, area);
                     if typing && s.job.is_none() && s.form.is_some() {
                         batch = previousBatch + 1;
                     }
@@ -1551,6 +1606,57 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     #[test]
+    fn directModeKeysAndMultilineCell() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('abc');")
+            .unwrap();
+        let mut s = Session::new(Some(path));
+        let mut cursor = 0;
+        let area = Rect::new(0, 0, 48, 16);
+        let mut term = Terminal::new(TestBackend::new(48, 16)).unwrap();
+        for (key, mode) in [
+            (K::F(2), Mode::Safe),
+            (K::Char('3'), Mode::Full),
+            (K::F(1), Mode::Read),
+            (K::F(3), Mode::Full),
+            (K::Char('1'), Mode::Read),
+            (K::Char('2'), Mode::Safe),
+        ] {
+            handle(&mut s, KeyEvent::new(K::F(2), M::NONE), &mut false);
+            term.draw(|f| draw(f, &s, false, 0)).unwrap();
+            input(&mut s, KeyEvent::new(key, M::NONE), &mut cursor, area);
+            assert!(s.form.is_none() && s.mode() == mode, "{}", s.error);
+        }
+        s.ask(Edit);
+        let long = "中文".repeat(200);
+        s.form.as_mut().unwrap().fields[0].1 = long.clone();
+        cursor = long.len();
+        for (code, mods) in [
+            (K::F(2), M::NONE),
+            (K::Char('n'), M::CONTROL),
+            (K::Char('尾'), M::NONE),
+        ] {
+            input(&mut s, KeyEvent::new(code, mods), &mut cursor, area);
+        }
+        term.draw(|f| draw(f, &s, false, cursor)).unwrap();
+        input(&mut s, KeyEvent::new(K::Enter, M::NONE), &mut cursor, area);
+        while s.poll() {
+            std::thread::yield_now();
+        }
+        assert!(s.unsaved(), "{}", s.error);
+        assert_eq!(
+            s.grid.rows[0][0],
+            rusqlite::types::Value::Text(format!("{long}\n\n尾"))
+        );
+        assert_eq!(
+            db.query_row("SELECT body FROM notes", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "abc"
+        );
+    }
+    #[test]
     fn inlineQueryWorkflow() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
@@ -1572,7 +1678,7 @@ mod tests {
                     cursor = form.fields[0].1.len();
                     form.initial = false;
                 }
-                input(s, k, &mut cursor);
+                input(s, k, &mut cursor, Rect::default());
             } else {
                 handle(s, workspaceKey(k), &mut side);
             }
@@ -1645,8 +1751,14 @@ mod tests {
         let mut s = Session::new(Some(path));
         s.ask(Query);
         let mut cursor = 0;
-        let mut press =
-            |code, modifiers| input(&mut s, KeyEvent::new(code, modifiers), &mut cursor);
+        let mut press = |code, modifiers| {
+            input(
+                &mut s,
+                KeyEvent::new(code, modifiers),
+                &mut cursor,
+                Rect::default(),
+            )
+        };
         press(K::Char('u'), M::CONTROL);
         for ch in "sel".chars() {
             press(K::Char(ch), M::NONE);
@@ -1661,7 +1773,12 @@ mod tests {
             "SELECT\n    123hjklnpsq"
         );
         assert!(s.job.is_none() && !s.quit);
-        input(&mut s, KeyEvent::new(K::Char('t'), M::CONTROL), &mut cursor);
+        input(
+            &mut s,
+            KeyEvent::new(K::Char('t'), M::CONTROL),
+            &mut cursor,
+            Rect::default(),
+        );
         assert_eq!(s.form.as_ref().unwrap().fields[0].1, "SELECT 123hjklnpsq");
         let mut term = Terminal::new(TestBackend::new(48, 16)).unwrap();
         term.draw(|f| {
